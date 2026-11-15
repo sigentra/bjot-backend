@@ -34,8 +34,15 @@ const database = {
       return session;
     },
     findUnique: async () => session,
-    update: async ({ data }) => { const { answers, ...result } = data; history.push(data); session = { ...session, ...result }; return session; },
+    update: async ({ data }) => {
+      const { answers, ...result } = data;
+      history.push(data);
+      session = { ...session, ...result, answers: answers.createMany.data.map((row) => ({ ...row,
+        question: sets.flatMap((set) => set.questions).find((question) => question.id === row.questionId) })) };
+      return session;
+    },
   },
+  cbtAnswer: { findMany: async () => session.answers },
   $queryRaw: async (_parts, id, owner) => session?.id === id && session?.quizTakerId === owner ? [{ id }] : [],
   $transaction: async (fn) => fn(database),
 };
@@ -119,11 +126,40 @@ test('grading counts only the saved paper, includes unanswered questions, and re
   assert.equal(response.body.submission.score, 40);
   assert.equal(response.body.submission.totalPoints, 80);
   assert.equal(response.body.submission.percentage, 50);
+  assert.deepEqual(response.body.submission.subjectScores, [{ subjectId: sets[1].id, subjectTitle: 'Physics', score: 40, totalPoints: 80, percentage: 50 }]);
   assert.equal(history.length, 1);
   assert.equal(history[0].answers.createMany.data.length, 40);
   const retry = await call('post', '/submit-single-subject', { sessionId, answers: [] });
   assert.deepEqual(retry.body.submission, response.body.submission);
   assert.equal(history.length, 1);
+});
+
+test('multi-subject results include raw points per saved subject and exact elapsed seconds', async () => {
+  await call('post', '/start-session', { questionSetIds: sets.map((set) => set.id) });
+  session.startedAt = new Date(Date.now() - 125_000);
+  const answers = session.answers.filter((row) => row.questionSetId === sets[1].id).slice(0, 10)
+    .map((row) => ({ questionId: row.questionId, answer: 'Right' }));
+  const response = await call('post', '/submit', { sessionId, answers });
+  const result = response.body.submission;
+  assert.equal(response.statusCode, 200);
+  assert.equal(result.timeTaken, 125);
+  assert.equal(result.score, 20);
+  assert.equal(result.totalPoints, 360);
+  assert.equal(result.scoreOutOf400, 25);
+  assert.deepEqual(result.subjectScores.map((set) => set.scoreOutOf100), [0, 25, 0, 0]);
+  assert.deepEqual(result.subjectScores.map((set) => [set.subjectTitle, set.score, set.totalPoints]),
+    [['English', 0, 120], ['Physics', 20, 80], ['Chemistry', 0, 80], ['Biology', 0, 80]]);
+  assert.equal(result.subjectScores.reduce((sum, set) => sum + set.score, 0), result.score);
+  assert.equal(result.subjectScores.reduce((sum, set) => sum + set.totalPoints, 0), result.totalPoints);
+});
+
+test('full English marks contribute 100 out of 400 despite its larger paper', async () => {
+  await call('post', '/start-session', { questionSetIds: sets.map((set) => set.id) });
+  const answers = session.answers.filter((row) => row.questionSetId === sets[0].id)
+    .map((row) => ({ questionId: row.questionId, answer: 'Right' }));
+  const response = await call('post', '/submit', { sessionId, answers });
+  assert.equal(response.body.submission.scoreOutOf400, 100);
+  assert.deepEqual(response.body.submission.subjectScores.map((set) => set.scoreOutOf100), [100, 0, 0, 0]);
 });
 
 test('multi-subject submission can score 100 percent against its sampled questions', async () => {
@@ -132,6 +168,7 @@ test('multi-subject submission can score 100 percent against its sampled questio
   const response = await call('post', '/submit', { sessionId, answers });
   assert.equal(response.body.submission.totalPoints, 360);
   assert.equal(response.body.submission.percentage, 100);
+  assert.equal(response.body.submission.scoreOutOf400, 400);
   assert.equal(history[0].answers.createMany.data.length, 180);
 });
 

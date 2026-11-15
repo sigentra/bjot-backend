@@ -77,9 +77,25 @@ function fingerprint(question) {
   return JSON.stringify([key(question.passage), key(question.question), ...question.options.map(key)]);
 }
 
+// Imported papers retain their original sources for administrators. Remove
+// pasted citations only when presenting question text and corrections to students.
+function withoutReferences(value) {
+  return clean(value)
+    .replace(/(?:[\t ]+\|[\t ]+)?\b(?:ref(?:erence)?s?|source(?:\s+(?:diagram|image))?|image\s+(?:source|reference))\s*:\s*<?(?:https?:\/\/|www\.)[^\s<>\]]+>?/gi, '')
+    .replace(/(?:[\t ]+\|[\t ]+)?\[([^\]\r\n]*)\]\s*\(\s*(?:https?:\/\/|www\.)[^)\r\n]*\)/gi,
+      (_, label) => /^(?:ref(?:erence)?s?|source(?:\s+(?:diagram|image))?|image\s+(?:source|reference))$/i.test(label.trim()) ? '' : label)
+    .replace(/\(\s*(?:https?:\/\/|www\.)[^\s<>)]*\s*\)/gi, '')
+    .replace(/(?:[\t ]+\|[\t ]+)?(?:https?:\/\/|www\.)[^\s<>\]]+/gi, '')
+    .replace(/\(\s*\)|\[\s*\]|<\s*>/g, '')
+    .replace(/^[\t ]+|[\t ]+$/gm, '')
+    .replace(/[\t ]{2,}/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
 function publicQuestion(question) {
-  return { _id: question.id, type: 'multiple-choice', question: question.question,
-    passage: question.passage, diagram: question.mediaUrl || null, diagramAlt: question.mediaAlt || '',
+  return { _id: question.id, type: 'multiple-choice', question: withoutReferences(question.question),
+    passage: withoutReferences(question.passage), diagram: question.mediaUrl || null, diagramAlt: withoutReferences(question.mediaAlt),
     options: question.options, points: 1, order: question.orderNum };
 }
 
@@ -87,11 +103,11 @@ function grade(questions, answers) {
   const review = questions.map((question) => {
     const yourAnswer = answers[question.id] || '';
     const isCorrect = key(yourAnswer) === key(question.correctAnswer);
-    return { questionId: question.id, question: question.question, yourAnswer,
-      correctAnswer: question.correctAnswer, isCorrect, explanation: question.explanation || '' };
+    return { questionId: question.id, question: withoutReferences(question.question), yourAnswer,
+      correctAnswer: question.correctAnswer, isCorrect, explanation: withoutReferences(question.explanation) };
   });
   const score = review.filter((item) => item.isCorrect).length;
   return { score, totalPoints: questions.length, percentage: questions.length ? Math.round(score / questions.length * 10000) / 100 : 0, review };
 }
 
-module.exports = { MAX_ROWS, MAX_FILE_BYTES, parseQuestionCsv, validateQuestion, publicQuestion, grade, key, fingerprint };
+module.exports = { MAX_ROWS, MAX_FILE_BYTES, parseQuestionCsv, validateQuestion, publicQuestion, grade, key, fingerprint, withoutReferences };

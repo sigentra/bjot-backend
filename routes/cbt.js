@@ -3,6 +3,7 @@ const { randomInt } = require('node:crypto');
 const prisma = require('../utils/database');
 const { verifyQuizTaker } = require('../middleware/auth');
 const { AUTO_GRADED_TYPES, publicQuestion, gradeQuestions, reviewQuestions, validateAnswers } = require('../utils/public-exam');
+const { multiSubjectScores } = require('../utils/exam-scores');
 
 const router = express.Router();
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -121,7 +122,7 @@ function submit(singleSubject) {
       const submittedAt = new Date();
       const timeTaken = Math.max(0, Math.floor((submittedAt - session.startedAt) / 1000));
       const byId = new Map(req.body.answers.map((answer) => [answer.questionId, answer.answer]));
-      const saved = await db.cbtSubmission.update({ where: { id: sessionId }, data: {
+      const saved = await db.cbtSubmission.update({ where: { id: sessionId }, include: { questionSets: { orderBy: { orderNum: 'asc' } } }, data: {
         ...grade, submittedAt, timeTaken,
         answers: { deleteMany: {}, createMany: { data: session.answers.map((row, index) => {
           const answer = byId.get(row.questionId) ?? '';
@@ -136,7 +137,15 @@ function submit(singleSubject) {
     });
     const savedAnswers = await prisma.cbtAnswer.findMany({ where: { cbtSubmissionId: submission.id }, include: { question: true } });
     const available = savedAnswers.filter((row) => row.question);
+    const subjectScores = submission.questionSets.map((set) => {
+      const answers = savedAnswers.filter((row) => row.questionSetId === set.questionSetId);
+      const score = answers.reduce((sum, row) => sum + row.pointsAwarded, 0);
+      const totalPoints = answers.reduce((sum, row) => sum + row.pointsPossible, 0);
+      return { subjectId: set.questionSetId, subjectTitle: set.title, score, totalPoints,
+        percentage: totalPoints ? Math.round(score / totalPoints * 10000) / 100 : 0 };
+    });
     res.json({ success: true, submission: { ...result(submission),
+      ...multiSubjectScores(subjectScores),
       review: reviewQuestions(available.map((row) => row.question), available.map((row) => ({ questionId: row.questionId, answer: row.answer || '' }))) } });
   });
 }

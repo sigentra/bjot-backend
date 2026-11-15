@@ -32,7 +32,10 @@ const db = {
     },
     update: async ({ where, data }) => Object.assign(sessions.find((session) => session.id === where.id), data),
   },
-  publicMockAttempt: { create: async ({ data }) => {
+  publicMockAttempt: { findUnique: async ({ where }) => {
+    const attempt = attempts.find((item) => item.id === where.id);
+    return attempt && { ...attempt, session: sessions.find((item) => item.id === attempt.sessionId) };
+  }, create: async ({ data }) => {
     assert(!attempts.some((attempt) => attempt.sessionId === data.sessionId), 'one attempt per session');
     const attempt = { id: uuid(sequence++), ...data };
     attempts.push(attempt);
@@ -85,17 +88,54 @@ const legacySubmit = (email = 'student@example.com', headers = deviceHeaders(ema
   name: 'Student', email, questionSetCombination: quiz.questionSets.map((set) => set.questionSetId), answers: [],
 }, { quizId: quiz.id }, headers);
 
-test('listing and session responses preserve both admin settings in either state', async () => {
+test('listing and session responses preserve admin settings and session calculator availability in either state', async () => {
   for (const enabled of [false, true]) {
     quiz.multipleAttempts = enabled;
     quiz.looseFocus = enabled;
+    quiz.displayCalculator = enabled;
     const listed = await call(router, 'get', '/question-sets');
     assert.equal(listed.body.mocks[0].multipleAttempts, enabled);
     assert.equal(listed.body.mocks[0].looseFocus, enabled);
     const started = await start();
     assert.equal(started.body.session.multipleAttempts, enabled);
     assert.equal(started.body.session.looseFocus, enabled);
+    assert.equal(started.body.session.displayCalculator, enabled);
   }
+});
+
+test('mock results include weighted subject scores, unanswered subjects, and stable server elapsed time on retries', async () => {
+  const ids = quiz.questionSets.map((set) => set.questionSetId).reverse();
+  const first = (await start('student@example.com', ids)).body.session;
+  sessions[0].createdAt = new Date(Date.now() - 125_000);
+  const answers = quiz.questionSets[0].questions.slice(0, 3).map((question) => ({ questionId: question.id, answer: 'Right' }));
+  const response = await submit(first.id, answers);
+  assert.equal(response.statusCode, 200);
+  const result = response.body.attempt;
+  assert.equal(result.score, 6);
+  assert.equal(result.totalPoints, 96);
+  assert.equal(result.timeTaken, 125);
+  assert.equal(result.scoreOutOf400, 25);
+  assert.deepEqual(result.subjectScores.map((set) => set.scoreOutOf100), [0, 0, 0, 25]);
+  assert.deepEqual(result.subjectScores.map((set) => set.subjectId), ids);
+  assert.deepEqual(result.subjectScores.map((set) => [set.score, set.totalPoints, set.percentage]),
+    [[0, 24, 0], [0, 24, 0], [0, 24, 0], [6, 24, 25]]);
+  assert.deepEqual((await submit(first.id, [])).body.attempt, result);
+});
+
+test('public mock scores weight subjects equally despite different question counts', async () => {
+  for (const set of quiz.questionSets.slice(1)) set.questions = set.questions.slice(0, 6);
+  const first = (await start()).body.session;
+  const answers = quiz.questionSets[0].questions.map((question) => ({ questionId: question.id, answer: 'Right' }));
+  const response = await submit(first.id, answers);
+  assert.equal(response.body.attempt.scoreOutOf400, 100);
+  assert.equal(response.body.gradedResult.scoreOutOf400, 100);
+  assert.deepEqual(response.body.attempt.subjectScores.map((set) => set.scoreOutOf100), [100, 0, 0, 0]);
+});
+
+test('mock elapsed time is capped at the exam time limit', async () => {
+  const first = (await start()).body.session;
+  sessions[0].createdAt = new Date(Date.now() - 8000_000);
+  assert.equal((await submit(first.id)).body.attempt.timeTaken, 7200);
 });
 
 test('single-attempt public mocks reject normalized-email retakes through both APIs until admin enables them', async () => {

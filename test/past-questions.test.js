@@ -1,7 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const jwt = require('jsonwebtoken');
-const { parseQuestionCsv, grade } = require('../utils/past-questions');
+const { parseQuestionCsv, grade, publicQuestion, withoutReferences } = require('../utils/past-questions');
 
 const uuid = (n) => `11111111-1111-4111-8111-${String(n).padStart(12, '0')}`;
 const studentId = uuid(9000);
@@ -74,6 +74,31 @@ test('CSV import validates every row, answer text, and duplicate questions', () 
   assert.equal(parseQuestionCsv(Buffer.from(`${header}\n${row}`)).errors.length, 0);
 });
 
+test('student questions and corrections omit pasted references while retaining diagrams, content and stored sources', () => {
+  const question = { ...papers[0].questions[0],
+    question: 'From the diagram above, find the area of triangle PQR | [Source diagram](https://myschool.ng/storage/classroom/triangle.png)',
+    passage: 'Use the diagram.\nSource: https://example.com/geometry',
+    explanation: 'Area = ½ × base × height.\n\nREF:https://en.wikipedia.org/wiki/Triangle',
+    mediaUrl: 'https://myschool.ng/storage/classroom/triangle.png', mediaAlt: 'Triangle PQR',
+  };
+  const original = structuredClone(question);
+  const shown = publicQuestion(question);
+  assert.equal(shown.question, 'From the diagram above, find the area of triangle PQR');
+  assert.equal(shown.passage, 'Use the diagram.');
+  assert.equal(shown.diagram, question.mediaUrl);
+  assert.equal(shown.diagramAlt, 'Triangle PQR');
+  const marked = grade([question], { [question.id]: 'Right' });
+  assert.equal(marked.score, 1);
+  assert.equal(marked.review[0].question, shown.question);
+  assert.equal(marked.review[0].explanation, 'Area = ½ × base × height.');
+  assert.deepEqual(question, original);
+  assert.equal(withoutReferences('Read [the passage](https://example.com/passage) then answer.'), 'Read the passage then answer.');
+  assert.equal(withoutReferences('x = (a + b) / 2\nReference: www.example.com/source'), 'x = (a + b) / 2');
+  assert.equal(withoutReferences('Reference:https://example.com/source'), '');
+  assert.equal(withoutReferences('|x| + |y| = 4'), '|x| + |y| = 4');
+  assert.equal(withoutReferences('Read this (https://example.com/source)'), 'Read this');
+});
+
 test('student and admin routes keep their separate authorization guards', () => {
   const student = router.stack.find((item) => item.route?.path === '/availability');
   assert.equal(student.route.stack[0].handle, verifyQuizTaker);
@@ -129,6 +154,11 @@ test('saved answers survive resume, grade on the server, and duplicate submit is
   assert.equal(first.body.result.score, 1);
   assert.equal(first.body.result.totalPoints, 8);
   assert.equal(first.body.result.review[0].correctAnswer, 'Right');
+  assert.equal(first.body.result.scoreOutOf400, 50);
+  assert.deepEqual(first.body.result.subjectScores.map((set) => set.scoreOutOf100), [50, 0, 0, 0]);
+  assert.deepEqual(first.body.result.subjectScores.map(({ subjectId, subjectTitle, score, totalPoints, percentage }) =>
+    ({ subjectId, subjectTitle, score, totalPoints, percentage })), subjects.map((subject, index) =>
+    ({ subjectId: subject.id, subjectTitle: subject.title, score: index === 0 ? 1 : 0, totalPoints: 2, percentage: index === 0 ? 50 : 0 })));
   const count = writes;
   const second = await call('post', '/attempts/:id/submit', { answers: { [questionId]: 'Wrong' } }, { id: attempt.id });
   assert.equal(writes, count);
@@ -146,6 +176,19 @@ test('expired attempts submit only saved answers and reject late changes', async
   assert.equal(attempt.score, 1);
   const result = await call('get', '/attempts/:id/result', {}, { id: attempt.id });
   assert.equal(result.body.result.score, 1);
+  assert.equal(result.body.result.timeTaken, 7200);
+});
+
+test('past-paper subject marks add to 400 with equal weight for different paper lengths', async () => {
+  await start();
+  const english = attempt.questionSnapshot.filter((question) => question.subjectId === subjectIds[0]);
+  attempt.questionSnapshot.push({ ...english[0], id: uuid(8001) });
+  attempt.totalPoints++;
+  const answers = Object.fromEntries(attempt.questionSnapshot.filter((question) => question.subjectId === subjectIds[0])
+    .map((question) => [question.id, 'Right']));
+  const response = await call('post', '/attempts/:id/submit', { answers }, { id: attempt.id });
+  assert.equal(response.body.result.scoreOutOf400, 100);
+  assert.deepEqual(response.body.result.subjectScores.map((subject) => subject.scoreOutOf100), [100, 0, 0, 0]);
 });
 
 test('active Pro and Pro Max students can load, start, resume, save, submit and review through the full guarded route stack', async () => {

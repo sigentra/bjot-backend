@@ -46,6 +46,12 @@ const database = {
     update: async ({ where, data }) => Object.assign(progress.find((row) => row.id === where.id), data),
   },
   quizSubmission: {
+    findUnique: async ({ where }) => {
+      const submission = submissions.find((row) => row.id === where.id);
+      return submission && { ...submission, quiz,
+        answers: answers.filter((row) => row.submissionId === submission.id),
+        questionSetOrder: submission.questionSetOrder?.create || [] };
+    },
     findFirst: async ({ where }) => submissions.find((row) => matches(row, where)) || null,
     create: async ({ data }) => {
       const row = { id: `submission-${sequence++}`, ...data, answers: [] };
@@ -260,6 +266,29 @@ test('pool grading uses only the chosen four subjects and rejects delivery or su
   assert.deepEqual(submissions[0].questionSetOrder.create.map((row) => row.orderValue), [1, 2, 3, 5]);
   const details = await call('get', '/quiz/:quizId');
   assert.equal(details.body.quiz.totalPoints, 8);
+  quiz.viewResults = true;
+  quiz.viewAnswer = false;
+  const result = await call('get', '/submission/:submissionId', {}, { submissionId: submissions[0].id });
+  assert.equal(result.statusCode, 200);
+  assert.equal(result.body.submission.scoreOutOf400, 400);
+  assert.deepEqual(result.body.submission.subjectScores.map((subject) => subject.scoreOutOf100), [100, 100, 100, 100]);
+  assert.equal('answersByQuestionSet' in result.body.submission, false, 'scores are available even with answer review disabled');
+});
+
+test('assigned multi-subject results scale each subject to 100 rather than scaling combined raw points', async () => {
+  quiz.examType = 'multi-subject';
+  quiz.viewResults = true;
+  quiz.viewAnswer = false;
+  quiz.questionSets = ['English', 'Physics', 'Chemistry', 'Biology'].map((title, index) => ({
+    questionSetId: `subject-${index}`, title, orderNum: index + 1,
+    questions: [{ id: `question-${index}`, points: index === 0 ? 60 : 40 }],
+  }));
+  submissions.push({ id: 'completed-mock', quizTakerId: studentId, score: 60, totalPoints: 180, percentage: 33.33, status: 'auto-graded' });
+  answers.push({ submissionId: 'completed-mock', quizQuestionId: 'question-0', pointsAwarded: 60, pointsPossible: 60 });
+  const response = await call('get', '/submission/:submissionId', {}, { submissionId: 'completed-mock' });
+  assert.equal(response.statusCode, 200);
+  assert.equal(response.body.submission.scoreOutOf400, 100);
+  assert.deepEqual(response.body.submission.subjectScores.map((subject) => subject.scoreOutOf100), [100, 0, 0, 0]);
 });
 
 test('a resumed pool attempt keeps its choices; a permitted retake can choose a new combination without changing previous results', async () => {

@@ -30,6 +30,7 @@ test('subject selection supports English aliases, enforces membership, and prese
 let session;
 let attempt;
 let grade;
+const previousAttempts = [];
 const db = {
   quiz: { findMany: async () => [quiz], findUnique: async () => quiz },
   questionSet: { findMany: async () => quiz.questionSets.map((set) => ({ id: set.questionSetId, title: set.title })), count: async () => 4 },
@@ -38,7 +39,14 @@ const db = {
     create: async ({ data }) => { session = { id: '30000000-0000-4000-8000-000000000001', createdAt: new Date(), ...data, quiz }; attempt = null; return session; },
     findUnique: async () => ({ ...session, attempt }),
   },
-  publicMockAttempt: { create: async ({ data }) => { attempt = { id: `attempt-${++attemptSequence}`, ...data }; return attempt; } },
+  publicMockAttempt: {
+    findUnique: async ({ where }) => previousAttempts.find((item) => item.id === where.id),
+    create: async ({ data }) => {
+      attempt = { id: `attempt-${++attemptSequence}`, ...data, session: { ...session } };
+      previousAttempts.push(attempt);
+      return attempt;
+    },
+  },
   publicMockGrade: { upsert: async ({ create }) => { grade ||= create; return grade; } },
   $queryRaw: async () => [{ id: quiz.id }],
   $transaction: async (run) => run(db),
@@ -68,6 +76,7 @@ test('public pool mocks save the chosen subjects and grade/review only that pape
   assert.equal(submitted.statusCode, 200);
   assert.equal(submitted.body.attempt.totalPoints, 15);
   assert.equal(submitted.body.attempt.score, 1);
+  assert.equal(submitted.body.attempt.scoreOutOf400, 100);
   assert.equal(submitted.body.review.length, 4, 'includes unanswered questions from chosen subjects only');
   assert.equal(submitted.body.countsForGrade, true);
   const invalid = await invoke('post', '/mock/sessions/:id/submit', { answers: [{ questionId: 'question-2', answer: 'A' }] }, { id: session.id });
@@ -77,6 +86,9 @@ test('public pool mocks save the chosen subjects and grade/review only that pape
   const retake = await invoke('post', '/mock/sessions/:id/submit', { answers: [] }, { id: session.id });
   assert.equal(retake.body.attempt.totalPoints, 10);
   assert.equal(retake.body.countsForGrade, false);
+  assert.equal(retake.body.attempt.scoreOutOf400, 0);
+  assert.equal(retake.body.gradedResult.scoreOutOf400, 100);
+  assert.deepEqual(retake.body.gradedResult.subjectScores.map((set) => set.subjectId), selected);
   assert.equal(grade, originalGrade, 'changing subjects on a retake cannot replace the first graded result');
 });
 

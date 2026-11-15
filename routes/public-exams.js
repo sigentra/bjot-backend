@@ -6,6 +6,7 @@ const { isEnglishSubject, matchesSubjects, sessionSubjects } = require('../utils
 const { publicMockTransaction, isPublicMockBusyError } = require('../utils/public-mock-transaction');
 const { assertPublicMockRetakeAllowed, assertPublicMockDevice, publicMockSubjects } = require('../utils/public-mock');
 const { ensurePublicMockDevice, requirePublicMockDevice } = require('../utils/public-mock-device');
+const { multiSubjectScores } = require('../utils/exam-scores');
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -28,6 +29,11 @@ function eligibleQuiz(quiz) {
 
 function publicResult(attempt) {
   return { score: attempt.score, totalPoints: attempt.totalPoints, percentage: Number(attempt.percentage) };
+}
+
+function mockScores(session, attempt) {
+  return multiSubjectScores(sessionSubjects(session).map((set) => ({ subjectId: set.questionSetId, subjectTitle: set.title,
+    ...gradeQuestions(set.questions, attempt.answers) })));
 }
 
 async function findOpenQuizzes() {
@@ -102,6 +108,7 @@ router.post('/mock/sessions', async (req, res) => {
     const durationSeconds = current.durationHours * 3600 + current.durationMinutes * 60 + current.durationSeconds;
     const session = { id: saved.id, quizId: current.id, title: current.title,
       multipleAttempts: current.multipleAttempts === true, looseFocus: current.looseFocus === true,
+      displayCalculator: current.displayCalculator === true,
       durationSeconds, remainingSeconds: Math.max(0, durationSeconds - Math.max(0, Math.floor((Date.now() - saved.createdAt.getTime()) / 1000))),
       questionSetIds: chosenSets.map((set) => set.questionSetId),
       questionsBySet: Object.fromEntries(chosenSets.map((set) => [set.questionSetId,
@@ -128,7 +135,7 @@ router.post('/mock/sessions/:id/submit', async (req, res) => {
       if (!attempt) {
         await assertPublicMockRetakeAllowed(tx, current.quiz, current.email, deviceHash);
         const result = gradeQuestions(questions, req.body.answers);
-        attempt = await tx.publicMockAttempt.create({ data: { sessionId: current.id, ...result, answers: req.body.answers } });
+        attempt = await tx.publicMockAttempt.create({ data: { sessionId: current.id, ...result, answers: req.body.answers, submittedAt: new Date() } });
       }
       if (!current.deviceHash) await tx.publicMockSession.update({ where: { id: current.id }, data: { deviceHash } });
       const grade = await tx.publicMockGrade.upsert({ where: { quizId_email: { quizId: current.quizId, email: current.email } },
@@ -137,7 +144,13 @@ router.post('/mock/sessions/:id/submit', async (req, res) => {
       return { current, attempt, grade };
     });
     const { current, attempt, grade } = result;
-    res.json({ success: true, attempt: publicResult(attempt), gradedResult: publicResult(grade), countsForGrade: grade.attemptId === attempt.id,
+    const duration = current.quiz.durationHours * 3600 + current.quiz.durationMinutes * 60 + current.quiz.durationSeconds;
+    const timeTaken = Math.min(duration, Math.max(0, Math.floor((attempt.submittedAt - current.createdAt) / 1000)));
+    const firstAttempt = grade.attemptId === attempt.id ? attempt
+      : await prisma.publicMockAttempt.findUnique({ where: { id: grade.attemptId }, include: { session: true } });
+    const firstSession = firstAttempt.session ? { ...firstAttempt.session, quiz: current.quiz } : current;
+    res.json({ success: true, attempt: { ...publicResult(attempt), timeTaken, ...mockScores(current, attempt) },
+      gradedResult: { ...publicResult(grade), ...mockScores(firstSession, firstAttempt) }, countsForGrade: grade.attemptId === attempt.id,
       review: current.quiz.viewAnswer === false ? [] : reviewQuestions(publicMockSubjects(current).flatMap((set) => set.questions), attempt.answers) });
   } catch (error) { sendError(res, error); }
 });

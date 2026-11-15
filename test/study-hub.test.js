@@ -53,12 +53,16 @@ test('attempt response hides correct answers and submission grades the saved sna
   assert.equal(response.body.attempt.questions.length, 40);
   assert.equal('correctAnswer' in response.body.attempt.questions[0], false);
   const answers = saved.questionIds.map((questionId) => ({ questionId, answer: 'Right' }));
+  saved.startedAt = new Date(Date.now() - 125_000);
   const submitted = await call('post', '/attempts/:id/submit', { id: attemptId }, { answers });
   assert.equal(submitted.statusCode, 200);
   assert.equal(submitted.body.result.score, 40);
   assert.equal(submitted.body.result.totalPoints, 40);
   assert.equal(submitted.body.result.percentage, 100);
   assert.equal(submitted.body.result.review.length, 40);
+  assert.equal(submitted.body.result.timeTaken, 125);
+  const reloaded = await call('get', '/attempts/:id', { id: attemptId });
+  assert.equal(reloaded.body.attempt.timeTaken, 125);
   assert.equal(saved.answers.length, 40);
 });
 

@@ -4,6 +4,7 @@ const { verifyAdmin, verifyQuizTaker } = require('../middleware/auth');
 const { parseQuestionCsv, validateQuestion, publicQuestion, grade, fingerprint } = require('../utils/past-questions');
 
 const { requirePro } = require('../utils/subscriptions');
+const { multiSubjectScores } = require('../utils/exam-scores');
 const router = express.Router();
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ENGLISH = /^(?:use of english|english(?: language)?)$/;
@@ -29,7 +30,11 @@ const result = (attempt) => {
   const marked = grade(questions, attempt.answers);
   return { id: attempt.id, year: attempt.year, papers: attempt.paperSnapshot,
     score: attempt.score, totalPoints: attempt.totalPoints,
-    percentage: marked.percentage, timeTaken: Math.max(0, Math.floor((attempt.submittedAt - attempt.startedAt) / 1000)),
+    percentage: marked.percentage, timeTaken: Math.min(attempt.durationSeconds, Math.max(0, Math.floor((attempt.submittedAt - attempt.startedAt) / 1000))),
+    ...multiSubjectScores(attempt.paperSnapshot.map((paper) => {
+      const { score, totalPoints, percentage } = grade(questions.filter((question) => question.paperId === paper.id), attempt.answers);
+      return { subjectId: paper.subjectId, subjectTitle: paper.subjectTitle, score, totalPoints, percentage };
+    })),
     submittedAt: attempt.submittedAt, review: marked.review };
 };
 const attemptView = (attempt) => ({ id: attempt.id, year: attempt.year, papers: attempt.paperSnapshot,

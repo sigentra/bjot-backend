@@ -7,6 +7,7 @@ const { calculateStreak } = require('../utils/streak');
 const { selectedSubjects, selectionError } = require('../utils/mock-subjects');
 const { lockQuiz } = require('../utils/quiz-editing');
 const { orderedQuestions } = require('../utils/question-order');
+const { multiSubjectScores } = require('../utils/exam-scores');
 
 router.use(['/quiz', '/submission'], verifyQuizTaker, (req, res, next) => {
   if (req.quizTaker.accountType !== 'premium') {
@@ -991,14 +992,26 @@ router.get("/submission/:submissionId", verifyQuizTaker, async (req, res) => {
       },
     };
 
+    const reviewSets = quiz.studentSelectsSubjects
+      ? quiz.questionSets.filter((set) => submission.questionSetOrder.some((row) => row.orderValue === set.orderNum))
+      : quiz.questionSets;
+    const subjectScores = reviewSets.map((set) => {
+      const questions = set.questions.map((question) => {
+        const answer = submission.answers.find((item) => item.quizQuestionId === question.id);
+        return { score: answer?.pointsAwarded ?? 0, totalPoints: answer?.pointsPossible ?? question.points };
+      });
+      const score = questions.reduce((sum, item) => sum + item.score, 0);
+      const totalPoints = questions.reduce((sum, item) => sum + item.totalPoints, 0);
+      return { subjectId: set.questionSetId, subjectTitle: set.title, score, totalPoints,
+        percentage: totalPoints ? Math.round(score / totalPoints * 10000) / 100 : 0 };
+    });
+    Object.assign(responseData.submission, multiSubjectScores(subjectScores));
+
     // Include answers if allowed - organized by question set
     if (canViewAnswers) {
       const answersByQuestionSet = [];
 
       // Iterate through ALL question sets in the quiz
-      const reviewSets = quiz.studentSelectsSubjects
-        ? quiz.questionSets.filter((set) => submission.questionSetOrder.some((row) => row.orderValue === set.orderNum))
-        : quiz.questionSets;
       for (const questionSet of reviewSets) {
         const questionSetData = {
           questionSetTitle: questionSet.title,

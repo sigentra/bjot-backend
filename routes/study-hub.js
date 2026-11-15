@@ -152,6 +152,7 @@ router.get('/attempts/:id', async (req, res) => {
     const attempt = await prisma.studyAttempt.findFirst({ where: { id: req.params.id, studentId: req.quizTaker.id }, include: { topic: { select: { name: true, questionSet: { select: { title: true } } } } } });
     if (!attempt) return res.status(404).json({ success: false, message: 'Attempt not found' });
     if (attempt.submittedAt) return res.json({ success: true, attempt: { id: attempt.id, submittedAt: attempt.submittedAt, score: attempt.score, totalPoints: attempt.totalPoints, percentage: attempt.totalPoints ? Math.round(attempt.score / attempt.totalPoints * 10000) / 100 : 0,
+      timeTaken: Math.max(0, Math.floor((attempt.submittedAt - attempt.startedAt) / 1000)),
       review: reviewQuestions(attempt.questionSnapshot, attempt.answers || []) } });
     res.json({ success: true, attempt: { id: attempt.id, topic: attempt.topic.name, subject: attempt.topic.questionSet.title,
       startedAt: attempt.startedAt, questions: attempt.questionSnapshot.map(publicQuestion) } });
@@ -166,10 +167,12 @@ router.post('/attempts/:id/submit', async (req, res) => {
     if (attempt.submittedAt) return res.status(409).json({ success: false, message: 'This attempt has already been submitted' });
     if (!validateAnswers(req.body?.answers, new Set(attempt.questionIds))) return res.status(400).json({ success: false, message: 'Answers contain invalid question IDs or values' });
     const result = gradeQuestions(attempt.questionSnapshot, req.body.answers);
+    const submittedAt = new Date();
     const saved = await prisma.studyAttempt.updateMany({ where: { id: attempt.id, studentId: req.quizTaker.id, submittedAt: null },
-      data: { answers: req.body.answers, score: result.score, totalPoints: result.totalPoints, submittedAt: new Date() } });
+      data: { answers: req.body.answers, score: result.score, totalPoints: result.totalPoints, submittedAt } });
     if (!saved.count) return res.status(409).json({ success: false, message: 'This attempt has already been submitted' });
-    res.json({ success: true, result: { ...result, review: reviewQuestions(attempt.questionSnapshot, req.body.answers) } });
+    res.json({ success: true, result: { ...result, timeTaken: Math.max(0, Math.floor((submittedAt - attempt.startedAt) / 1000)),
+      review: reviewQuestions(attempt.questionSnapshot, req.body.answers) } });
   } catch (error) { failure(res, error); }
 });
 
