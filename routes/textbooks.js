@@ -4,6 +4,7 @@ const prisma = require('../utils/database');
 const { verifyAdmin, verifyQuizTaker } = require('../middleware/auth');
 const { subscriptionFor } = require('../utils/subscriptions');
 const storage = require('../utils/textbook-storage');
+const reader = require('../utils/textbook-reader');
 
 const router = express.Router();
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -104,11 +105,29 @@ router.get('/books', handle(async (req, res) => {
   res.json({ success: true, textbooks });
 }));
 
-router.get('/books/:id/download', handle(async (req, res) => {
+async function studentBook(req) {
   if (!UUID.test(req.params.id)) fail(400, 'Invalid textbook ID.');
   const book = await prisma.textbook.findFirst({ where: { id: req.params.id, ...studentAccess(req.quizTaker.id) } });
   if (!book) fail(404, 'Textbook not found for your subjects.');
-  res.json({ success: true, url: await storage.createDownloadUrl(book.objectKey, book.fileName), expiresIn: storage.DOWNLOAD_SECONDS });
+  return book;
+}
+
+router.get('/books/:id/reader', handle(async (req, res) => {
+  const book = await studentBook(req);
+  res.json({ success: true, textbook: { id: book.id, title: book.title }, pageCount: await reader.getPageCount(book) });
+}));
+
+router.get('/books/:id/pages/:page', handle(async (req, res) => {
+  if (!/^[1-9]\d{0,5}$/.test(req.params.page)) fail(400, 'Invalid textbook page.');
+  const book = await studentBook(req);
+  const image = await reader.renderPage(book, Number(req.params.page));
+  res.set({ 'Content-Type': 'image/webp', 'X-Content-Type-Options': 'nosniff',
+    'Cross-Origin-Resource-Policy': 'same-origin', 'Content-Disposition': 'inline' });
+  res.send(image);
+}));
+
+router.get('/books/:id/download', (_req, res) => res.status(403).json({
+  success: false, code: 'DOWNLOAD_DISABLED', message: 'Textbooks are available only in the online reader.',
 }));
 
 module.exports = router;

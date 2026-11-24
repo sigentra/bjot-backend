@@ -5,7 +5,7 @@ const jwt = require('jsonwebtoken');
 
 const id = (n) => `11111111-1111-4111-8111-${String(n).padStart(12, '0')}`;
 const studentId = id(1), adminId = id(2), subjectId = id(3), otherSubjectId = id(4);
-let student, subjects, books, signedDownloads, uploadError;
+let student, subjects, books, signedDownloads, uploadError, readerCalls;
 const project = (book, select) => select ? Object.fromEntries(Object.keys(select).map((key) =>
   [key, key === 'subject' ? subjects.find((subject) => subject.id === book.subjectId) : book[key]])) : book;
 const matching = (book, where = {}) => {
@@ -40,6 +40,15 @@ require.cache[storagePath] = { id: storagePath, filename: storagePath, loaded: t
   createDownloadUrl: async () => { signedDownloads++; return 'https://private.example/signed-download'; },
   deleteFile: async () => {},
 } };
+const readerPath = require.resolve('../utils/textbook-reader');
+require.cache[readerPath] = { id: readerPath, filename: readerPath, loaded: true, exports: {
+  getPageCount: async () => { readerCalls++; return 2; },
+  renderPage: async (_book, page) => {
+    readerCalls++;
+    if (page > 2) throw Object.assign(new Error('Textbook page not found.'), { status: 404 });
+    return Buffer.from('RIFF-test-page-WEBP');
+  },
+} };
 process.env.JWT_SECRET = 'textbooks-test-secret';
 const app = express();
 app.use(express.json());
@@ -59,13 +68,15 @@ test.beforeEach(() => {
     { id: otherSubjectId, title: 'Chemistry', isActive: true, students: [] }];
   books = [subjectId, otherSubjectId].map((subjectId, index) => ({ id: id(10 + index), subjectId, title: 'Textbook', description: '',
     fileName: 'book.pdf', fileSize: 500, objectKey: `textbooks/${index}.pdf`, isPublished: true, uploadCompletedAt: new Date() }));
-  signedDownloads = 0; uploadError = false;
+  signedDownloads = 0; uploadError = false; readerCalls = 0;
 });
 async function request(path, { role = 'quiztaker', method = 'GET', body } = {}) {
   const token = role ? jwt.sign({ id: role === 'admin' ? adminId : studentId, role }, process.env.JWT_SECRET) : null;
   const response = await fetch(`${base}${path}`, { method, headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}),
     'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
-  return { status: response.status, body: await response.json(), cache: response.headers.get('cache-control') };
+  const contentType = response.headers.get('content-type');
+  return { status: response.status, body: contentType?.startsWith('image/') ? Buffer.from(await response.arrayBuffer()) : await response.json(),
+    cache: response.headers.get('cache-control'), contentType };
 }
 
 test('textbook endpoints require authentication and admin writes reject student tokens', async () => {
@@ -85,43 +96,57 @@ test('active Pro and Pro Max students see only published textbooks for their ass
     assert.deepEqual(response.body.textbooks.map((book) => book.id), [id(10)]);
     assert.equal('objectKey' in response.body.textbooks[0], false);
     assert.equal(response.cache, 'private, no-store');
-    assert.equal((await request(`/books/${id(10)}/download`)).status, 200);
+    const reader = await request(`/books/${id(10)}/reader`);
+    assert.equal(reader.status, 200);
+    assert.equal(reader.body.pageCount, 2);
+    assert.equal('url' in reader.body, false);
+    assert.equal('objectKey' in reader.body.textbook, false);
+    const page = await request(`/books/${id(10)}/pages/1`);
+    assert.equal(page.status, 200);
+    assert.equal(page.contentType, 'image/webp');
+    assert.equal(page.cache, 'private, no-store');
+    assert.equal(page.body.subarray(0, 4).toString(), 'RIFF');
   }
 });
 
-test('regular, Lite, legacy premium, and expired subscriptions cannot list or download textbooks', async () => {
+test('regular, Lite, legacy premium, and expired subscriptions cannot list or view textbook pages', async () => {
   for (const change of [{ accountType: 'regular' }, { subscriptionLevel: 'lite' }, { subscriptionLevel: null },
     { subscriptionLevel: 'pro', subscriptionExpiresAt: new Date(Date.now() - 1000) }]) {
     Object.assign(student, { accountType: 'premium', subscriptionLevel: 'pro', subscriptionExpiresAt: null }, change);
-    for (const path of ['/books', `/books/${id(10)}/download`]) {
+    for (const path of ['/books', `/books/${id(10)}/reader`, `/books/${id(10)}/pages/1`]) {
       const response = await request(path);
       assert.equal(response.status, 403);
       assert.equal(response.body.code, 'PRO_REQUIRED');
     }
   }
   assert.equal(signedDownloads, 0);
+  assert.equal(readerCalls, 0);
 });
 
 test('inactive students and admin tokens cannot access the student library', async () => {
   assert.equal((await request('/books', { role: 'admin' })).status, 403);
   student.isActive = false;
-  assert.equal((await request(`/books/${id(10)}/download`)).status, 403);
+  assert.equal((await request(`/books/${id(10)}/reader`)).status, 403);
+  assert.equal((await request(`/books/${id(10)}/pages/1`)).status, 403);
 });
 
 test('direct IDs cannot bypass enrollment, subject status, publication, or upload completion', async () => {
-  assert.equal((await request(`/books/${id(11)}/download`)).status, 404);
+  assert.equal((await request(`/books/${id(11)}/reader`)).status, 404);
+  assert.equal((await request(`/books/${id(11)}/pages/1`)).status, 404);
   for (const change of [{ isPublished: false }, { uploadCompletedAt: null }]) {
     Object.assign(books[0], { isPublished: true, uploadCompletedAt: new Date() }, change);
-    assert.equal((await request(`/books/${id(10)}/download`)).status, 404);
+    assert.equal((await request(`/books/${id(10)}/reader`)).status, 404);
+    assert.equal((await request(`/books/${id(10)}/pages/1`)).status, 404);
     assert.equal((await request('/books')).body.textbooks.length, 0);
   }
   Object.assign(books[0], { isPublished: true, uploadCompletedAt: new Date() });
   subjects[0].isActive = false;
-  assert.equal((await request(`/books/${id(10)}/download`)).status, 404);
+  assert.equal((await request(`/books/${id(10)}/pages/1`)).status, 404);
   subjects[0].isActive = true;
   subjects[0].students = [];
-  assert.equal((await request(`/books/${id(10)}/download`)).status, 404);
+  assert.equal((await request(`/books/${id(10)}/pages/1`)).status, 404);
   assert.equal(signedDownloads, 0);
+  assert.equal(readerCalls, 0);
 });
 
 const validUpload = () => ({ subjectId, title: ' Essential Physics ', description: 'Revision guide',
@@ -139,9 +164,10 @@ test('admin upload stays private until validated and published, and can be unpub
   assert.equal((await request(`/admin/books/${book.id}/complete`, { role: 'admin', method: 'POST', body: { isPublished: true } })).status, 400);
   uploadError = false;
   assert.equal((await request(`/admin/books/${book.id}/complete`, { role: 'admin', method: 'POST', body: { isPublished: true } })).status, 200);
-  assert.equal((await request(`/books/${book.id}/download`)).status, 200);
+  assert.equal((await request(`/books/${book.id}/reader`)).status, 200);
+  assert.equal((await request(`/books/${book.id}/pages/1`)).status, 200);
   assert.equal((await request(`/admin/books/${book.id}`, { role: 'admin', method: 'PATCH', body: { isPublished: false } })).status, 200);
-  assert.equal((await request(`/books/${book.id}/download`)).status, 404);
+  assert.equal((await request(`/books/${book.id}/pages/1`)).status, 404);
   assert.equal((await request(`/admin/books/${book.id}`, { role: 'admin', method: 'DELETE' })).status, 200);
   assert.equal((await request(`/admin/books/${book.id}/download`, { role: 'admin' })).status, 404);
 });
@@ -153,6 +179,22 @@ test('invalid metadata, files, subjects, and IDs are rejected', async () => {
     assert.equal((await request('/admin/uploads', { role: 'admin', method: 'POST', body: { ...validUpload(), ...change } })).status, 400);
   }
   assert.equal((await request('/admin/uploads', { role: 'admin', method: 'POST', body: { ...validUpload(), subjectId: id(99) } })).status, 404);
-  assert.equal((await request('/books/invalid/download')).status, 400);
-  assert.equal((await request(`/books/${id(99)}/download`)).status, 404);
+  assert.equal((await request('/books/invalid/reader')).status, 400);
+  assert.equal((await request(`/books/${id(99)}/pages/1`)).status, 404);
+});
+
+test('students cannot obtain original PDFs or signed URLs; admins retain their preview', async () => {
+  const response = await request(`/books/${id(10)}/download`);
+  assert.equal(response.status, 403);
+  assert.equal(response.body.code, 'DOWNLOAD_DISABLED');
+  assert.equal(signedDownloads, 0);
+  assert.equal((await request(`/admin/books/${id(10)}/download`, { role: 'admin' })).status, 200);
+  assert.equal(signedDownloads, 1);
+});
+
+test('invalid and out-of-range page numbers are rejected', async () => {
+  for (const page of ['0', '-1', '1.5', 'abc', '1000000']) {
+    assert.equal((await request(`/books/${id(10)}/pages/${page}`)).status, 400);
+  }
+  assert.equal((await request(`/books/${id(10)}/pages/3`)).status, 404);
 });

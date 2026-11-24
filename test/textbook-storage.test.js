@@ -56,3 +56,12 @@ test('missing uploads return a retryable completion error', async () => {
   S3Client.prototype.send = async () => { throw { $metadata: { httpStatusCode: 404 } }; };
   await assert.rejects(storage.verifyUpload('missing.pdf', 500), { status: 409 });
 });
+
+test('only the server can read PDF bytes for rendering; unexpected storage objects are rejected', async () => {
+  let size = 500;
+  S3Client.prototype.send = async () => ({ ContentLength: size, ContentType: 'application/pdf',
+    Body: { transformToByteArray: async () => Buffer.from('%PDF-test'), destroy() {} } });
+  assert.equal(Buffer.from(await storage.readFile('test.pdf')).toString(), '%PDF-test');
+  size = storage.MAX_TEXTBOOK_BYTES + 1;
+  await assert.rejects(storage.readFile('test.pdf'), { status: 422 });
+});

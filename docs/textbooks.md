@@ -7,13 +7,16 @@ publish, unpublish, and remove textbooks. Multiple textbooks can belong to a sub
 
 Students open Textbooks from the dashboard or navigation. The backend checks
 the current account, subscription expiry, and subject assignments on every list
-and download request. Only active Pro and Pro Max students can access published,
+and reader/page request. Only active Pro and Pro Max students can access published,
 completed uploads for their assigned active subjects. Regular, Lite, expired,
 inactive, and legacy premium accounts without an explicit Pro tier cannot access them.
 
 ## Deployment
 
-1. Install backend dependencies, then run `npx prisma generate` and
+1. Use Node.js 22.13 or newer (Node 24 is supported). Install backend dependencies,
+   including `pdfjs-dist`, `@napi-rs/canvas`, and its platform binary. Keep PDF.js's
+   `standard_fonts`, `cmaps`, `wasm`, and worker files in the server bundle.
+   Then run `npx prisma generate` and
    `npx prisma migrate deploy` against the intended deployment database.
 2. Create a **separate private R2 bucket**. Keep its public development URL
    (`r2.dev`) disabled and do not attach a public custom domain. Do not reuse the
@@ -45,10 +48,23 @@ inactive, and legacy premium accounts without an explicit Pro tier cannot access
 Files upload directly from the admin browser to R2 using a five-minute signed PUT
 URL bound to PDF content type and declared size. Completion verifies stored size,
 MIME type, and the `%PDF-` header before publication. Files do not pass through
-Next.js request bodies. Students receive a signed GET URL valid for 60 seconds
-only after authorization; textbook responses and redirects disable caching.
-A signed URL remains usable by anyone holding it until it expires. A downloaded
-copy cannot be revoked. Do not publish permanent object URLs.
+Next.js request bodies.
+
+Students read at `/textbooks/:id` inside the student portal. The backend renders
+individual pages to WebP and the reader draws them on a canvas with page navigation
+and zoom. Students receive neither the original PDF nor an R2 URL. The old student
+download endpoint is blocked, the student proxy cannot reach it or admin routes,
+and the reader has no download/print controls. Its textbook content is hidden when
+printing. Every page request rechecks subject and plan eligibility, including
+cached pages; responses disable browser/CDN caching. The backend bounds PDF
+render concurrency and caches at most one source PDF plus 16 MB of page images
+for two minutes per server process. Rendering is on demand, so this reader change
+does not require a new database migration or re-uploading existing textbooks.
+
+Admin previews retain their signed GET URL valid for 60 seconds. Never publish
+permanent object URLs. View-only delivery prevents direct PDF downloads through
+the student app; screenshots and saving/reconstructing visible pages cannot be
+fully prevented by a website.
 
 See Cloudflare's [presigned URL documentation](https://developers.cloudflare.com/r2/api/s3/presigned-urls/)
 and [CORS configuration](https://developers.cloudflare.com/r2/buckets/cors/).
@@ -80,11 +96,13 @@ Student routes require a student bearer token and the access rules above:
 | Method | `/api/textbooks` path | Purpose |
 | --- | --- | --- |
 | GET | `/books` | Eligible textbook metadata (no permanent file URL or object key) |
-| GET | `/books/:id/download` | Authorized, short-lived PDF URL |
+| GET | `/books/:id/reader` | Authorized title and page count |
+| GET | `/books/:id/pages/:page` | Authorized rendered WebP page (not PDF bytes) |
+| GET | `/books/:id/download` | Blocked with `DOWNLOAD_DISABLED` |
 
 The portal API proxies allow only their respective routes. Student requests
 cannot proxy administrator endpoints.
 
-Run `node --test test/textbooks.test.js test/textbook-storage.test.js` for HTTP
-authorization/CRUD tests and storage validation/signature tests. These use test
-fixtures, not a live database or R2 bucket.
+Run `node --test test/textbooks.test.js test/textbook-storage.test.js test/textbook-reader.test.js`
+for HTTP authorization/CRUD tests, storage validation/signature tests, and actual
+PDF-to-image rendering tests. These use test fixtures, not a live database or R2 bucket.

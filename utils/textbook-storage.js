@@ -64,4 +64,15 @@ function deleteFile(key) {
   return withStorage((client, bucket) => client.send(new DeleteObjectCommand({ Bucket: bucket, Key: key })));
 }
 
-module.exports = { MAX_TEXTBOOK_BYTES, DOWNLOAD_SECONDS, createUploadUrl, verifyUpload, createDownloadUrl, deleteFile };
+function readFile(key) {
+  return withStorage(async (client, bucket) => {
+    const object = await client.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
+    if (object.ContentType !== 'application/pdf' || !object.ContentLength || object.ContentLength > MAX_TEXTBOOK_BYTES) {
+      object.Body?.destroy();
+      throw Object.assign(new Error('This textbook cannot be opened in the reader.'), { status: 422 });
+    }
+    return object.Body.transformToByteArray();
+  });
+}
+
+module.exports = { MAX_TEXTBOOK_BYTES, DOWNLOAD_SECONDS, createUploadUrl, verifyUpload, createDownloadUrl, deleteFile, readFile };
