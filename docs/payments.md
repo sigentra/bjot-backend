@@ -26,7 +26,7 @@ No database migration, Bachs account configuration, or deployment is performed b
 Server-owned prices match `quiztaker-bjot/src/lib/pricing.ts`; the browser submits only a plan ID. The database/catalog use integer kobo; the adapter sends Bachs major-unit strings (e.g. `"10000.00"` NGN).
 
 - Foundation: 1 calendar month; Advanced: 2; Ultimate: 3. Month-end dates clamp to the destination month's last day.
-- Lite grants premium classes and study support. Pro and Pro Max also grant JAMB past-question access.
+- Lite grants premium classes and study support. Pro and Pro Max also grant JAMB past-question access and published textbooks for assigned subjects. See [Textbooks](textbooks.md) for private storage setup.
 - Pro Max expires at the end of **31 March 2027, Africa/Lagos** by default. `PRO_MAX_EXPIRES_AT` is an exclusive timestamp; update it for future cycles. Pro Max cannot be purchased once that cutoff passes.
 - Same-level purchases extend existing paid expiry. Higher-level monthly purchases begin immediately for their full duration, preserving any later existing expiry. Pro Max retains its fixed cutoff; upgrades from access lasting beyond that date require staff assistance. Lower-level purchases are blocked while a higher level is active. Pro Max cannot be repurchased while active.
 - Existing premium accounts retain their existing class access. They do not gain Pro past-question access unless they have an explicit Pro entitlement. Existing paid students can be migrated deliberately with an audited plan ID, level and expiry; no historical plan is guessed.

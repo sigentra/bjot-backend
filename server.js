@@ -63,6 +63,7 @@ app.use('/api/quiztaker', require('./routes/quiztaker'));
 app.use('/api/quiz', require('./routes/quiz'));
 app.use('/api/questionset', require('./routes/questionset'));
 app.use('/api/study-hub', require('./routes/study-hub'));
+app.use('/api/textbooks', require('./routes/textbooks'));
 // NEW: Public routes for regular students (no authentication required)
 app.use('/api/public/quiz', require('./routes/public.js'));
 app.use('/api/public-exams', require('./routes/public-exams'));

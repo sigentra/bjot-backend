@@ -13,6 +13,8 @@
   "author": "Ejiofor Olisaemeka",
   "license": "ISC",
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.1176.0",
+    "@aws-sdk/s3-request-presigner": "^3.1176.0",
     "@prisma/client": "^6.19.2",
     "bcryptjs": "^3.0.3",
     "cors": "^2.8.5",
@@ -23,11 +25,10 @@
     "multer": "^2.0.2",
     "nodemailer": "^7.0.12",
     "papaparse": "^5.5.3",
-    "xlsx": "^0.18.5",
-    "prisma": "^6.19.2"
+    "prisma": "^6.19.2",
+    "xlsx": "^0.18.5"
   },
   "devDependencies": {
     "nodemon": "^3.1.11"
-    
   }
 }

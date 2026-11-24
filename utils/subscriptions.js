@@ -7,7 +7,7 @@ function subscriptionFor(student, now = new Date()) {
     planId: student.subscriptionPlanId || null,
     planLevel: student.subscriptionLevel || null,
     expiresAt,
-    // Legacy premium accounts retain classes, but must have an explicit Pro plan for past questions.
+    // Legacy premium accounts retain classes, but need an explicit Pro tier for past questions and textbooks.
     hasProAccess: active && ['pro', 'pro-max'].includes(student.subscriptionLevel),
   };
 }

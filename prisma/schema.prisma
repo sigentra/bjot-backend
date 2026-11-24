@@ -30,6 +30,7 @@ model Admin {
   quizzes          Quiz[]
   gradedSubmissions QuizSubmission[] @relation("GradedBy")
   pastPapers      PastPaper[]
+  textbooks      Textbook[]
 
   // Attendance / schedule relations
   attendanceSessionsCreated AttendanceSession[]      @relation("AttendanceSessionCreatedBy")
@@ -143,6 +144,7 @@ model QuestionSet {
   quizTakerQuestionSets  QuizTakerQuestionSet[]
   cbtQuestionSets        CbtQuestionSet[]
   pastPapers             PastPaper[]
+  textbooks              Textbook[]
   gameSessions           GameSession[]
   attendanceSessions     AttendanceSession[]
   weeklyClassSessions    WeeklyClassSession[]
@@ -193,6 +195,27 @@ model TopicTest {
 
   @@index([topicId, createdAt])
   @@map("topic_tests")
+}
+
+model Textbook {
+  id                String    @id @default(uuid()) @db.Uuid
+  subjectId         String    @map("subject_id") @db.Uuid
+  title             String    @db.VarChar(255)
+  description       String    @default("") @db.VarChar(2000)
+  objectKey         String    @unique @map("object_key") @db.VarChar(500)
+  fileName          String    @map("file_name") @db.VarChar(255)
+  fileSize          Int       @map("file_size")
+  isPublished       Boolean   @default(false) @map("is_published")
+  uploadCompletedAt DateTime? @map("upload_completed_at")
+  createdById       String    @map("created_by") @db.Uuid
+  createdAt         DateTime  @default(now()) @map("created_at")
+  updatedAt         DateTime  @updatedAt @map("updated_at")
+
+  subject   QuestionSet @relation(fields: [subjectId], references: [id], onDelete: Cascade)
+  createdBy Admin       @relation(fields: [createdById], references: [id], onDelete: Restrict)
+
+  @@index([subjectId, isPublished])
+  @@map("textbooks")
 }
 
 model StudyMaterial {
