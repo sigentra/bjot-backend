@@ -51,8 +51,16 @@ MIME type, and the `%PDF-` header before publication. Files do not pass through
 Next.js request bodies.
 
 Students read at `/textbooks/:id` inside the student portal. The backend renders
-individual pages to WebP and the reader draws them on a canvas with page navigation
-and zoom. Students receive neither the original PDF nor an R2 URL. The old student
+individual pages to WebP. The student reader shows a continuous, scrollable book
+with page navigation and zoom. It prioritizes the current page and the next five,
+then prepares the remaining book in the background. A session keeps up to 64 MB of
+compressed page images; only pages near the viewport have decoded canvases.
+Prepared pages are reused when navigating back, so page changes do not clear the
+whole reader or refetch an image each time. Large books evict distant images as
+needed. Closing the reader cancels preloading and releases image URLs; nothing
+is saved in local storage or shared between students. Access is rechecked every
+minute while visible and when returning to the reader. Students receive neither
+the original PDF nor an R2 URL. The old student
 download endpoint is blocked, the student proxy cannot reach it or admin routes,
 and the reader has no download/print controls. Its textbook content is hidden when
 printing. Every page request rechecks subject and plan eligibility, including

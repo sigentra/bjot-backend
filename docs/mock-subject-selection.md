@@ -17,6 +17,23 @@ The exam detail page's Edit Exam action opens the same settings and topic builde
 
 Subject choices are locked after the attempt starts. Permitted retakes may select a different combination, and each assigned submission saves its own subject order. Public rankings retain the existing first-completed-score rule.
 
+Assigned mock submissions save a subject's answers using bulk writes inside one
+transaction. The transaction holds a shared paper lock and an exclusive lock on
+that student's assignment: different students can submit concurrently, while
+duplicate requests and retake starts for the same student remain serialized.
+Admin question replacement keeps its conflicting exclusive paper lock. Retried
+partial submissions preserve earlier subjects and omitted answers; a retry after
+a completed save returns the existing result without creating another attempt or
+history entry. Transaction/pool failures return a retryable 503 message without
+exposing Prisma internals. The student keeps unsaved answers in memory
+and can use Retry submission without refreshing the page.
+
+Deploy the backend and student portal together for this submission fix. It does
+not add a database migration or change existing exam assignments or saved scores.
+Students with the error page still open should keep it open until deployment,
+then retry. Answers that were never saved and have already been lost by closing
+or refreshing a page cannot be reconstructed by this fix.
+
 Duration creation and editing preserve explicit zero minutes and seconds. Previously, the creation fallback added 30 minutes when minutes was zero, turning two hours into 150 minutes. Existing stored durations are not guessed or rewritten; admins can correct them through Edit Exam. Assigned starts and resumes return the remaining seconds calculated using server time, so the countdown does not depend on the student's device clock matching the server.
 
-Local verification: `node --test test/assigned-quiz.test.js test/mock-subjects.test.js test/quiz-question-selection.test.js test/quiz-editing.test.js test/quiz-duration.test.js test/quiz-duration-routes.test.js test/public-exams-route.test.js test/admin-submissions.test.js`, Prisma schema validation, and TypeScript/lint checks in both portals. Browser checks use local API fixtures with the real UI components. These checks never create live exams or submit student results.
+Local verification: `node --test test/assigned-quiz.test.js test/assigned-quiz-answers.test.js test/assigned-quiz-transaction.test.js test/mock-subjects.test.js test/quiz-question-selection.test.js test/quiz-editing.test.js test/quiz-duration.test.js test/quiz-duration-routes.test.js test/public-exams-route.test.js test/admin-submissions.test.js`, Prisma schema validation, and TypeScript/lint checks in both portals. Browser checks use local API fixtures with the real UI components. These checks never create live exams or submit student results.

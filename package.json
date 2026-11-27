@@ -11,6 +11,7 @@
     "dev": "nodemon server.js",
     "migrate:data": "node scripts/migrate-mongo-to-postgres.js",
     "seed:landing-content": "node scripts/seed-landing-content.js",
+    "payments:retry-onboarding": "node scripts/retry-payment-onboarding.js",
     "postinstall": "prisma generate"
   },
   "author": "Ejiofor Olisaemeka",

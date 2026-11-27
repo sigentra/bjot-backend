@@ -5,7 +5,8 @@ const prisma = require('../utils/database');
 const { subscriptionFor } = require('../utils/subscriptions');
 const { calculateStreak } = require('../utils/streak');
 const { selectedSubjects, selectionError } = require('../utils/mock-subjects');
-const { lockQuiz } = require('../utils/quiz-editing');
+const { assignedQuizTransaction, isAssignedQuizBusyError } = require('../utils/assigned-quiz-transaction');
+const { saveAssignedAnswers } = require('../utils/assigned-quiz-answers');
 const { orderedQuestions } = require('../utils/question-order');
 const { multiSubjectScores } = require('../utils/exam-scores');
 
@@ -371,8 +372,7 @@ router.post("/quiz/:quizId/set-question-order", verifyQuizTaker, async (req, res
     if (!Array.isArray(questionSetOrder) || !questionSetOrder.length || !questionSetOrder.every(Number.isInteger)) {
       throw selectionError('questionSetOrder must contain question-set order numbers');
     }
-    const saved = await prisma.$transaction(async (tx) => {
-      const assignedQuiz = await lockAssignedQuiz(tx, req.quizTaker.id, req.params.quizId);
+    const saved = await assignedQuizTransaction(prisma, { quizTakerId: req.quizTaker.id, quizId: req.params.quizId }, async (tx, assignedQuiz) => {
       if (!assignedQuiz) return false;
       const quiz = await tx.quiz.findUnique({ where: { id: req.params.quizId }, include: { questionSets: true } });
       if (!quiz || !quiz.isActive) throw selectionError('This quiz is not currently active');
@@ -424,15 +424,6 @@ async function ensureQuestionSetProgress(tx, assignedQuiz, quiz) {
     skipDuplicates: true,
   });
   return order;
-}
-
-// Serialize starts and submissions so a retake cannot reset an active attempt,
-// and duplicate final submissions cannot create another attempt.
-async function lockAssignedQuiz(tx, quizTakerId, quizId) {
-  await tx.$queryRaw`SELECT id FROM assigned_quizzes
-    WHERE quiz_taker_id = ${quizTakerId}::uuid AND quiz_id = ${quizId}::uuid FOR UPDATE`;
-  await lockQuiz(tx, quizId);
-  return tx.assignedQuiz.findFirst({ where: { quizTakerId, quizId } });
 }
 
 // @route   GET /api/quiztaker/quiz/:quizId/progress
@@ -494,8 +485,7 @@ router.get('/quiz/:quizId/progress', verifyQuizTaker, async (req, res) => {
 // @route   POST /api/quiztaker/quiz/:quizId/start
 router.post('/quiz/:quizId/start', verifyQuizTaker, async (req, res) => {
   try {
-    const started = await prisma.$transaction(async (tx) => {
-      const assignment = await lockAssignedQuiz(tx, req.quizTaker.id, req.params.quizId);
+    const started = await assignedQuizTransaction(prisma, { quizTakerId: req.quizTaker.id, quizId: req.params.quizId }, async (tx, assignment) => {
       if (!assignment) return null;
       const quiz = await tx.quiz.findUnique({ where: { id: req.params.quizId }, include: { questionSets: { orderBy: { orderNum: 'asc' } } } });
       if (!quiz) throw new Error('Quiz not found');
@@ -530,8 +520,7 @@ router.post('/quiz/:quizId/start', verifyQuizTaker, async (req, res) => {
 router.post('/quiz/:quizId/question-set/:questionSetOrder/start', verifyQuizTaker, async (req, res) => {
   try {
     const questionSetOrder = Number.parseInt(req.params.questionSetOrder, 10);
-    const result = await prisma.$transaction(async (tx) => {
-      const assignment = await lockAssignedQuiz(tx, req.quizTaker.id, req.params.quizId);
+    const result = await assignedQuizTransaction(prisma, { quizTakerId: req.quizTaker.id, quizId: req.params.quizId }, async (tx, assignment) => {
       if (!assignment) return null;
       if (assignment.status === 'completed') return { completed: true };
       const quiz = await tx.quiz.findUnique({ where: { id: req.params.quizId }, include: { questionSets: { orderBy: { orderNum: 'asc' } } } });
@@ -608,7 +597,7 @@ function autoGradeAnswer(questionType, userAnswer, correctAnswer) {
 // @access  Private (Quiz taker only)
 router.post("/quiz/:quizId/submit", verifyQuizTaker, async (req, res) => {
   try {
-    const { answers, questionSetOrder, isFinalSubmission } = req.body;
+    const { answers, questionSetOrder, isFinalSubmission } = req.body || {};
 
     if (!answers || !Array.isArray(answers)) {
       return res.status(400).json({
@@ -617,22 +606,29 @@ router.post("/quiz/:quizId/submit", verifyQuizTaker, async (req, res) => {
       });
     }
 
-    if (questionSetOrder === undefined) {
+    if (!Number.isInteger(questionSetOrder) || questionSetOrder < 1 ||
+      (isFinalSubmission !== undefined && typeof isFinalSubmission !== 'boolean')) {
       return res.status(400).json({
         success: false,
-        message: "Question set order is required",
+        message: "A valid question set order and submission flag are required",
       });
     }
 
-    // Use Prisma transactions for atomic operations
-    const result = await prisma.$transaction(async (tx) => {
-      // Get assigned quiz with lock
-      const assignedQuiz = await lockAssignedQuiz(tx, req.quizTaker.id, req.params.quizId);
+    const result = await assignedQuizTransaction(prisma, { quizTakerId: req.quizTaker.id, quizId: req.params.quizId }, async (tx, assignedQuiz) => {
 
       if (!assignedQuiz) {
-        throw new Error("This quiz is not assigned to you");
+        throw Object.assign(new Error("This quiz is not assigned to you"), { statusCode: 403 });
       }
       if (assignedQuiz.status === 'completed') {
+        const completed = await tx.quizSubmission.findFirst({
+          where: { assignedQuizId: assignedQuiz.id, quizId: req.params.quizId, quizTakerId: req.quizTaker.id,
+            status: { in: ['auto-graded', 'pending-manual-grading', 'graded'] } },
+          orderBy: { submittedAt: 'desc' },
+        });
+        if (completed) return {
+          submissionId: completed.id, overallScore: completed.score, overallTotalPoints: completed.totalPoints,
+          percentage: Number(completed.percentage), isFinalSubmission: true, status: completed.status, alreadySubmitted: true,
+        };
         throw Object.assign(new Error('This attempt has already been completed. Start a new attempt if retakes are allowed.'), { statusCode: 400 });
       }
 
@@ -716,67 +712,9 @@ router.post("/quiz/:quizId/submit", verifyQuizTaker, async (req, res) => {
         });
       }
 
-      // Process answers for this question set
-      let questionSetScore = 0;
-
-      for (const answerData of answers) {
-        const question = questionSet.questions.find(q => q.id === answerData.questionId);
-        
-        if (!question) {
-          console.warn(`Question ${answerData.questionId} not found in question set`);
-          continue;
-        }
-
-        // Auto-grade the answer
-        const gradeResult = autoGradeAnswer(
-          question.type,
-          answerData.answer,
-          question.correctAnswer
-        );
-
-        const pointsAwarded = gradeResult.isCorrect === true ? question.points : 0;
-        
-        // Check if answer already exists
-        const existingAnswer = await tx.submissionAnswer.findFirst({
-          where: {
-            submissionId: submission.id,
-            quizQuestionId: question.id
-          }
-        });
-
-        if (existingAnswer) {
-          // Update existing answer
-          await tx.submissionAnswer.update({
-            where: { id: existingAnswer.id },
-            data: {
-              answer: answerData.answer,
-              isCorrect: gradeResult.isCorrect,
-              pointsAwarded: pointsAwarded
-            }
-          });
-        } else {
-          // Create new answer
-          await tx.submissionAnswer.create({
-            data: {
-              submissionId: submission.id,
-              quizQuestionId: question.id,
-              questionSetOrder: questionSetOrder,
-              questionType: question.type,
-              answer: answerData.answer,
-              isCorrect: gradeResult.isCorrect,
-              pointsAwarded: pointsAwarded,
-              pointsPossible: question.points
-            }
-          });
-        }
-      }
-
-      // Recalculate from persisted answers so a partial re-submission cannot
-      // discard points that were awarded in an earlier request.
-      const questionSetAnswers = await tx.submissionAnswer.findMany({
-        where: { submissionId: submission.id, questionSetOrder },
+      const { questionSetScore, totalScore, hasEssay } = await saveAssignedAnswers(tx, {
+        submission, questionSet, questionSetOrder, answers, gradeAnswer: autoGradeAnswer,
       });
-      questionSetScore = questionSetAnswers.reduce((sum, answer) => sum + answer.pointsAwarded, 0);
 
       await tx.questionSetSubmission.upsert({
         where: {
@@ -802,45 +740,17 @@ router.post("/quiz/:quizId/submit", verifyQuizTaker, async (req, res) => {
         },
       });
 
-      // Update question set progress
-      const existingProgress = await tx.questionSetProgress.findFirst({
+      // Complete this subject without a separate read for each progress update.
+      const completedAt = new Date();
+      await tx.questionSetProgress.upsert({
         where: {
-          assignedQuizId: assignedQuiz.id,
-          questionSetOrder: questionSetOrder
-        }
+          unique_assignment_qs_order: { assignedQuizId: assignedQuiz.id, questionSetOrder },
+        },
+        create: { assignedQuizId: assignedQuiz.id, questionSetOrder, status: 'completed',
+          score: questionSetScore, totalPoints: questionSet.totalPoints, completedAt },
+        update: { status: 'completed', score: questionSetScore, totalPoints: questionSet.totalPoints, completedAt },
       });
-
-      if (existingProgress) {
-        await tx.questionSetProgress.update({
-          where: { id: existingProgress.id },
-          data: {
-            status: 'completed',
-            score: questionSetScore,
-            totalPoints: questionSet.totalPoints,
-            completedAt: new Date()
-          }
-        });
-      } else {
-        await tx.questionSetProgress.create({
-          data: {
-            assignedQuizId: assignedQuiz.id,
-            questionSetOrder: questionSetOrder,
-            status: 'completed',
-            score: questionSetScore,
-            totalPoints: questionSet.totalPoints,
-            completedAt: new Date()
-          }
-        });
-      }
-
-      // Calculate total score from all answers
-      const allAnswers = await tx.submissionAnswer.findMany({
-        where: { submissionId: submission.id }
-      });
-
-      const totalScore = allAnswers.reduce((sum, ans) => sum + ans.pointsAwarded, 0);
       const percentage = attemptTotalPoints > 0 ? (totalScore / attemptTotalPoints) * 100 : 0;
-      const hasEssay = allAnswers.some((answer) => answer.questionType === 'essay');
 
       // Handle final submission
       if (isFinalSubmission) {
@@ -903,9 +813,6 @@ router.post("/quiz/:quizId/submit", verifyQuizTaker, async (req, res) => {
         isFinalSubmission: isFinalSubmission || false,
         status: isFinalSubmission ? (hasEssay ? "pending-manual-grading" : "auto-graded") : "in-progress"
       };
-    }, {
-      maxWait: 5000, // Maximum time to wait for a transaction slot
-      timeout: 10000 // Maximum time for the transaction
     });
 
     res.json({
@@ -916,10 +823,13 @@ router.post("/quiz/:quizId/submit", verifyQuizTaker, async (req, res) => {
 
   } catch (error) {
     console.error("Submit quiz error:", error);
+    if (isAssignedQuizBusyError(error)) {
+      return res.status(503).json({ success: false, code: 'SUBMISSION_BUSY',
+        message: 'We could not save your exam yet. Keep this page open and retry submission.' });
+    }
     res.status(error.statusCode || 500).json({
       success: false,
-      message: error.message || "Server error",
-      error: error.message,
+      message: error.statusCode ? error.message : 'Unable to save your exam. Keep this page open and retry submission.',
     });
   }
 });

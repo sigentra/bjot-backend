@@ -4,23 +4,47 @@ const path = require('node:path');
 const { subscriptionFor, requirePro } = require('../utils/subscriptions');
 const { paymentPlans, addMonths } = require('../utils/payment-plans');
 const { kobo, validateCheckout, fulfillPayment } = require('../utils/payment-fulfillment');
+const { transporter } = require('../utils/emailService');
+const { ensurePaymentOnboarding } = require('../utils/payment-onboarding');
 
 const studentId = '00000000-0000-4000-8000-000000000001';
 const reference = 'bjot-00000000-0000-4000-8000-000000000002';
 const now = new Date('2026-11-04T10:00:00Z');
-const originalEnvironment = { STUDENT_APP_URL: process.env.STUDENT_APP_URL, PRO_MAX_EXPIRES_AT: process.env.PRO_MAX_EXPIRES_AT, BACHS_WEBHOOK_SECRET: process.env.BACHS_WEBHOOK_SECRET };
-let student, payments, providerCalls, studentWrites, paymentWrites, signatureValid, signatureInput, queue;
+const originalEnvironment = { STUDENT_APP_URL: process.env.STUDENT_APP_URL, PRO_MAX_EXPIRES_AT: process.env.PRO_MAX_EXPIRES_AT, BACHS_WEBHOOK_SECRET: process.env.BACHS_WEBHOOK_SECRET, SUPPORT_WHATSAPP_NUMBER: process.env.SUPPORT_WHATSAPP_NUMBER };
+let student, payments, providerCalls, studentWrites, paymentWrites, signatureValid, signatureInput, queue, emails, mailError, contact;
 const copy = (value) => structuredClone(value);
+function matches(item, where) {
+  return Object.entries(where).every(([key, value]) => {
+    if (key === 'OR') return value.some((condition) => matches(item, condition));
+    if (value instanceof Date) return item[key]?.getTime() === value.getTime();
+    if (value && typeof value === 'object') {
+      if ('not' in value) return item[key] != null;
+      if ('lt' in value) return item[key] != null && item[key] < value.lt;
+    }
+    return item[key] === value;
+  });
+}
+const originalSendMail = transporter.sendMail;
+transporter.sendMail = async (mail) => {
+  if (mailError) throw mailError;
+  emails.push(mail);
+  return { messageId: 'test-message' };
+};
 const database = {
+  landingPageContact: { findUnique: async () => contact },
   quizTaker: {
     findUnique: async ({ where }) => where.id === student.id ? copy(student) : null,
     update: async ({ where, data }) => { assert.equal(where.id, student.id); studentWrites++; Object.assign(student, data); return copy(student); },
   },
   payment: {
-    findUnique: async ({ where }) => copy(payments.find((item) => Object.entries(where).every(([key, value]) => item[key] === value)) || null),
+    findUnique: async ({ where, include }) => {
+      const result = copy(payments.find((item) => matches(item, where)) || null);
+      if (result && include?.quizTaker) result.quizTaker = { name: student.name };
+      return result;
+    },
     findFirst: async ({ where }) => copy(payments.find((item) => item.quizTakerId === where.quizTakerId && item.planId === where.planId && item.status === where.status && item.createdAt > where.createdAt.gt) || null),
-    create: async ({ data }) => { const result = { id: `payment-${payments.length + 1}`, createdAt: new Date(), status: 'pending', fulfilledAt: null, ...data }; payments.push(result); return copy(result); },
-    updateMany: async ({ where, data }) => { const matched = payments.filter((item) => Object.entries(where).every(([key, value]) => item[key] === value)); matched.forEach((item) => Object.assign(item, data)); return { count: matched.length }; },
+    create: async ({ data }) => { const result = { id: `payment-${payments.length + 1}`, createdAt: new Date(), status: 'pending', fulfilledAt: null, onboardingEmailSentAt: null, onboardingEmailStartedAt: null, ...data }; payments.push(result); return copy(result); },
+    updateMany: async ({ where, data }) => { const matched = payments.filter((item) => matches(item, where)); matched.forEach((item) => Object.assign(item, data)); return { count: matched.length }; },
     update: async ({ where, data }) => { paymentWrites++; const payment = payments.find((item) => item.id === where.id); Object.assign(payment, data); return copy(payment); },
   },
   $queryRaw: async (strings, id) => {
@@ -39,7 +63,7 @@ function payment(overrides = {}) {
   return { id: 'payment-1', reference, checkoutId: 'chk_test', quizTakerId: studentId,
     planId: 'science-foundation-pro', planLevel: 'pro', months: 1, fixedExpiresAt: null,
     amount: 1000000, currency: 'NGN', email: 'student@example.com', status: 'pending',
-    createdAt: now, fulfilledAt: null, ...overrides };
+    createdAt: now, fulfilledAt: null, onboardingEmailSentAt: null, onboardingEmailStartedAt: null, ...overrides };
 }
 function session(overrides = {}) {
   return { checkout_id: 'chk_test', reference, status: 'completed', payment_status: 'succeeded',
@@ -69,14 +93,17 @@ async function call(method, route, body, params = {}, owner = studentId, headers
   return res;
 }
 beforeEach(() => {
-  student = { id: studentId, email: 'student@example.com', accountType: 'regular', isActive: true };
+  student = { id: studentId, name: 'Test Student', email: 'student@example.com', accountType: 'regular', isActive: true };
   payments = []; providerCalls = []; studentWrites = 0; paymentWrites = 0;
+  emails = []; mailError = null; contact = { whatsapp: '+234 916 489 6938' };
+  delete process.env.SUPPORT_WHATSAPP_NUMBER;
   signatureValid = true; signatureInput = null; queue = Promise.resolve(); providerSession = session();
   process.env.STUDENT_APP_URL = 'https://students.example.com';
   process.env.BACHS_WEBHOOK_SECRET = 'test-webhook-secret';
   delete process.env.PRO_MAX_EXPIRES_AT;
 });
 after(() => {
+  transporter.sendMail = originalSendMail;
   for (const [key, value] of Object.entries(originalEnvironment)) {
     if (value === undefined) delete process.env[key]; else process.env[key] = value;
   }
@@ -187,9 +214,12 @@ test('verification reports pending without upgrade, and verifies a successful pa
   payments.push(payment()); providerSession = session({ status: 'open', payment_status: 'pending' });
   assert.equal((await call('get', '/verify/:reference', undefined, { reference })).body.status, 'pending');
   assert.equal(studentWrites, 0);
+  assert.equal(emails.length, 0);
   providerSession = session();
   const res = await call('get', '/verify/:reference', undefined, { reference });
   assert.equal(res.body.status, 'success'); assert.equal(res.body.subscription.hasProAccess, true);
+  assert.equal(res.body.onboarding.emailStatus, 'sent');
+  assert.equal(emails.length, 1);
 });
 
 test('webhook rejects invalid signature before reading payment state and preserves raw bytes', async () => {
@@ -210,6 +240,88 @@ test('webhook only reconciles known collections and duplicate deliveries do not 
   assert.equal((await emit('collection.succeeded')).statusCode, 200);
   assert.equal((await emit('collection.succeeded')).statusCode, 200);
   assert.equal(studentWrites, 1); assert.equal(providerCalls.length, 1);
+  assert.equal(emails.length, 1);
+});
+
+test('onboarding email includes a receipt and prefilled WhatsApp next steps, with escaped HTML', async () => {
+  student.name = '<img src=x onerror=alert(1)>';
+  payments.push(payment());
+  const res = await call('get', '/verify/:reference', undefined, { reference });
+  const mail = emails[0];
+  assert.equal(mail.to, 'student@example.com');
+  assert.match(mail.subject, /receipt and premium onboarding/);
+  assert.match(mail.text, /NGN|₦/);
+  assert.match(mail.text, /10,000\.00/);
+  assert.match(mail.text, /Science — Foundation Pro/);
+  assert.match(mail.text, /Receipt reference: bjot-/);
+  assert.match(mail.text, /class groups and other channels/);
+  assert.match(mail.html, /&lt;img src=x onerror=alert\(1\)&gt;/);
+  assert(!mail.html.includes('<img'));
+  const link = new URL(res.body.onboarding.whatsappUrl);
+  assert.equal(link.origin, 'https://wa.me');
+  assert.equal(link.pathname, '/2349164896938');
+  assert(link.searchParams.get('text').includes(reference));
+  assert(payments[0].onboardingEmailSentAt instanceof Date);
+});
+
+test('concurrent callback and webhook send one onboarding email after granting access once', async () => {
+  payments.push(payment());
+  const emit = () => call('post', '/webhook', Buffer.from(JSON.stringify({ type: 'collection.succeeded', data: { checkout_id: 'chk_test' } })));
+  await Promise.all([emit(), emit(), ...Array.from({ length: 6 }, () => call('get', '/verify/:reference', undefined, { reference }))]);
+  assert.equal(studentWrites, 1); assert.equal(emails.length, 1);
+  assert.equal((await emit()).statusCode, 200);
+  assert.equal(emails.length, 1);
+});
+
+test('SMTP failure preserves payment success and access; webhook retry sends without regranting', async () => {
+  payments.push(payment()); mailError = Object.assign(new Error('SMTP unavailable'), { code: 'ECONNECTION' });
+  const res = await call('get', '/verify/:reference', undefined, { reference });
+  assert.equal(res.statusCode, 200); assert.equal(res.body.status, 'success');
+  assert.equal(res.body.onboarding.emailStatus, 'pending');
+  assert.equal(res.body.subscription.hasProAccess, true);
+  assert(res.body.onboarding.whatsappUrl.includes(reference));
+  assert.equal(payments[0].onboardingEmailSentAt, null);
+  assert.equal(payments[0].onboardingEmailStartedAt, null);
+  const event = Buffer.from(JSON.stringify({ type: 'collection.succeeded', data: { checkout_id: 'chk_test' } }));
+  assert.equal((await call('post', '/webhook', event)).statusCode, 503);
+  mailError = null;
+  assert.equal((await call('post', '/webhook', event)).statusCode, 200);
+  assert.equal(studentWrites, 1); assert.equal(emails.length, 1); assert.equal(providerCalls.length, 1);
+});
+
+test('a live mail lease defers a competing sender; a stale lease is recovered', async () => {
+  payments.push(payment({ status: 'success', fulfilledAt: now, expiresAt: now, onboardingEmailStartedAt: new Date() }));
+  assert.equal((await ensurePaymentOnboarding(database, 'payment-1')).emailStatus, 'pending');
+  assert.equal(emails.length, 0);
+  payments[0].onboardingEmailStartedAt = new Date(Date.now() - 6 * 60000);
+  assert.equal((await ensurePaymentOnboarding(database, 'payment-1')).emailStatus, 'sent');
+  assert.equal(emails.length, 1);
+});
+
+test('support contact uses admin settings, environment override, or the existing BJOT fallback', async () => {
+  const { onboardingDetails } = require('../utils/payment-onboarding');
+  contact = { whatsapp: '+234 800 000 0001' };
+  assert.equal((await onboardingDetails(database, payment())).supportNumber, '2348000000001');
+  process.env.SUPPORT_WHATSAPP_NUMBER = '+234 800 000 0002';
+  assert.equal((await onboardingDetails(database, payment())).supportNumber, '2348000000002');
+  delete process.env.SUPPORT_WHATSAPP_NUMBER; contact = null;
+  assert.equal((await onboardingDetails(database, payment())).supportNumber, '2349164896938');
+  process.env.SUPPORT_WHATSAPP_NUMBER = 'not a phone';
+  payments.push(payment());
+  const res = await call('get', '/verify/:reference', undefined, { reference });
+  assert.equal(res.body.status, 'success'); assert.equal(res.body.onboarding.emailStatus, 'pending');
+  assert.equal(emails.length, 0);
+});
+
+test('onboarding cannot send for unfulfilled, mismatched, failed, or unowned payments', async () => {
+  payments.push(payment());
+  assert.equal(await ensurePaymentOnboarding(database, 'payment-1'), null);
+  providerSession = session({ amount: '0.01' });
+  assert.equal((await call('get', '/verify/:reference', undefined, { reference })).statusCode, 409);
+  assert.equal((await call('get', '/verify/:reference', undefined, { reference }, 'other-student')).statusCode, 404);
+  payments[0].status = 'failed'; payments[0].fulfilledAt = now;
+  assert.equal(await ensurePaymentOnboarding(database, 'payment-1'), null);
+  assert.equal(emails.length, 0);
 });
 
 

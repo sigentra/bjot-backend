@@ -6,6 +6,7 @@ const { paymentPlans } = require('../utils/payment-plans');
 const { subscriptionFor } = require('../utils/subscriptions');
 const { bachs, validSignature, assertConfiguration } = require('../utils/bachs');
 const { fulfillPayment } = require('../utils/payment-fulfillment');
+const { ensurePaymentOnboarding } = require('../utils/payment-onboarding');
 const router = express.Router();
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
 const handle = (fn) => async (req, res) => {
@@ -22,14 +23,15 @@ function frontendOrigin() {
   return url.origin;
 }
 async function reconcile(payment) {
-  if (payment.fulfilledAt) return true;
-  if (!payment.checkoutId) return false;
+  if (payment.fulfilledAt) return { paid: true, onboarding: await ensurePaymentOnboarding(prisma, payment.id) };
+  if (!payment.checkoutId) return { paid: false, onboarding: null };
   const session = await bachs(`/v1/checkout-sessions/${encodeURIComponent(payment.checkoutId)}`);
   if (['expired', 'cancelled'].includes(session.status)) {
     await prisma.payment.updateMany({ where: { id: payment.id, fulfilledAt: null }, data: { status: 'failed' } });
     fail(400, 'This checkout has expired or was cancelled. Return to plans to start a new checkout.');
   }
-  return fulfillPayment(prisma, payment, session);
+  const paid = await fulfillPayment(prisma, payment, session);
+  return { paid, onboarding: paid ? await ensurePaymentOnboarding(prisma, payment.id) : null };
 }
 
 // Mounted with express.raw BEFORE the application's JSON parser.
@@ -47,7 +49,9 @@ router.post('/webhook', handle(async (req, res) => {
   }
   if (!payment) return res.sendStatus(200);
   if (payment.checkoutId !== event.data.checkout_id) return res.sendStatus(400);
-  if (!await reconcile(payment)) return res.sendStatus(503);
+  const result = await reconcile(payment);
+  // Ask Bachs to retry mail failures even when paid access was already granted.
+  if (!result.paid || result.onboarding?.emailStatus !== 'sent') return res.sendStatus(503);
   res.sendStatus(200);
 }));
 
@@ -98,7 +102,7 @@ router.get('/verify/:reference', handle(async (req, res) => {
   if (!/^bjot-[0-9a-f-]{36}$/.test(req.params.reference)) fail(400, 'Invalid payment reference.');
   const payment = await prisma.payment.findUnique({ where: { reference: req.params.reference } });
   if (!payment || payment.quizTakerId !== req.quizTaker.id) fail(404, 'Payment not found.');
-  const paid = await reconcile(payment);
-  res.json({ success: true, status: paid ? 'success' : 'pending', subscription: await readSubscription(req.quizTaker.id) });
+  const { paid, onboarding } = await reconcile(payment);
+  res.json({ success: true, status: paid ? 'success' : 'pending', subscription: await readSubscription(req.quizTaker.id), onboarding });
 }));
 module.exports = router;

@@ -14,9 +14,14 @@ let history;
 let locks;
 let dashboardQuery;
 let sequence;
-const matches = (row, where) => Object.entries(where).every(([key, value]) => row[key] === value);
+let bulkFailure;
+let answerBatches;
+const matches = (row, where) => Object.entries(where).every(([key, value]) => value?.in ? value.in.includes(row[key]) : row[key] === value);
 const database = {
-  quiz: { findUnique: async () => quiz },
+  quiz: { findUnique: async (query) => {
+    const requestedOrder = query?.include?.questionSets?.where?.orderNum;
+    return requestedOrder === undefined ? quiz : { ...quiz, questionSets: quiz.questionSets.filter((set) => set.orderNum === requestedOrder) };
+  } },
   quizTaker: { findUnique: async (query) => {
     dashboardQuery = query;
     return { id: studentId, assignedQuizzes: [{ ...assignment, quiz, submissions }] };
@@ -44,6 +49,11 @@ const database = {
     count: async ({ where }) => progress.filter((row) => matches(row, where)).length,
     create: async ({ data }) => { const row = { id: `progress-${sequence++}`, ...data }; progress.push(row); return row; },
     update: async ({ where, data }) => Object.assign(progress.find((row) => row.id === where.id), data),
+    upsert: async ({ where, create, update }) => {
+      const row = progress.find((row) => matches(row, where.unique_assignment_qs_order));
+      if (row) return Object.assign(row, update);
+      const created = { id: `progress-${sequence++}`, ...create }; progress.push(created); return created;
+    },
   },
   quizSubmission: {
     findUnique: async ({ where }) => {
@@ -52,7 +62,12 @@ const database = {
         answers: answers.filter((row) => row.submissionId === submission.id),
         questionSetOrder: submission.questionSetOrder?.create || [] };
     },
-    findFirst: async ({ where }) => submissions.find((row) => matches(row, where)) || null,
+    findFirst: async ({ where, include, orderBy }) => {
+      const rows = submissions.filter((row) => matches(row, where));
+      if (orderBy) rows.sort((a, b) => new Date(b.submittedAt) - new Date(a.submittedAt));
+      const row = rows[0];
+      return row ? { ...row, ...(include?.answers ? { answers: answers.filter((answer) => answer.submissionId === row.id) } : {}) } : null;
+    },
     create: async ({ data }) => {
       const row = { id: `submission-${sequence++}`, ...data, answers: [] };
       submissions.push(row);
@@ -65,8 +80,19 @@ const database = {
     findMany: async ({ where }) => answers.filter((row) => matches(row, where)),
     create: async ({ data }) => { const row = { id: `answer-${sequence++}`, ...data }; answers.push(row); return row; },
     update: async ({ where, data }) => Object.assign(answers.find((row) => row.id === where.id), data),
+    deleteMany: async ({ where }) => { answers = answers.filter((row) => !matches(row, where)); },
+    createMany: async ({ data }) => {
+      answerBatches++;
+      if (bulkFailure) throw bulkFailure;
+      for (const row of data) answers.push({ id: `answer-${sequence++}`, ...row });
+      return { count: data.length };
+    },
   },
-  questionSetSubmission: { upsert: async ({ create }) => { setSubmissions.push(create); } },
+  questionSetSubmission: { upsert: async ({ where, create, update }) => {
+    const row = setSubmissions.find((row) => matches(row, where.unique_submission_qs_order));
+    if (row) return Object.assign(row, update);
+    setSubmissions.push(create); return create;
+  } },
   quizTakenHistory: { create: async ({ data }) => { history.push(data); } },
   $queryRaw: async (parts, owner, id) => {
     if (parts.join('').includes('FROM quizzes')) { assert.equal(owner, quizId); return [{ id: quizId }]; }
@@ -76,7 +102,14 @@ const database = {
     locks++;
     return assignment ? [{ id: assignment.id }] : [];
   },
-  $transaction: async (fn) => fn(database),
+  $transaction: async (fn) => {
+    const before = structuredClone({ assignment, order, progress, submissions, answers, setSubmissions, history, sequence });
+    try { return await fn(database); }
+    catch (error) {
+      ({ assignment, order, progress, submissions, answers, setSubmissions, history, sequence } = before);
+      throw error;
+    }
+  },
 };
 const databasePath = require.resolve('../utils/database');
 require.cache[databasePath] = { id: databasePath, filename: databasePath, loaded: true, exports: database };
@@ -89,6 +122,7 @@ test.beforeEach(() => {
   assignment = { id: 'assignment', quizTakerId: studentId, quizId, status: 'pending', startedAt: null, completedAt: null };
   order = []; progress = []; submissions = []; answers = []; setSubmissions = []; history = [];
   locks = 0; dashboardQuery = null; sequence = 1;
+  bulkFailure = null; answerBatches = 0;
 });
 
 async function call(method, path, body = {}, params = {}) {
@@ -199,10 +233,96 @@ test('quiz details preserve the admin focus permission in both states', async ()
 test('a repeated final submission cannot create a new attempt, even with retakes enabled', async () => {
   await start();
   await submit();
-  assert.equal((await submit()).statusCode, 400);
+  const repeated = await submit(1, true, 'Wrong');
+  assert.equal(repeated.statusCode, 200);
+  assert.equal(repeated.body.submission.alreadySubmitted, true);
+  assert.equal(repeated.body.submission.submissionId, submissions[0].id);
+  assert.equal(submissions[0].score, 2, 'a retried completed request cannot overwrite the saved result');
   assert.equal(submissions.length, 1);
   assert.equal(history.length, 1);
   assert.equal(assignment.status, 'completed');
+});
+
+test('a full 180-question paper saves one answer batch per subject and grades every persisted answer', async () => {
+  quiz.examType = 'multi-subject';
+  quiz.questionSets = [60, 40, 40, 40].map((count, index) => ({ id: `set-${index + 1}`, title: `Subject ${index + 1}`,
+    orderNum: index + 1, totalPoints: count, questions: Array.from({ length: count }, (_, number) => ({
+      id: `q-${index}-${number}`, type: 'multiple-choice', correctAnswer: 'Right', points: 1,
+    })) }));
+  quiz.totalPoints = 180;
+  await start();
+  for (const subject of quiz.questionSets) {
+    const response = await call('post', '/quiz/:quizId/submit', { questionSetOrder: subject.orderNum,
+      isFinalSubmission: subject.orderNum === 4, answers: subject.questions.map((q) => ({ questionId: q.id, answer: 'Right' })) });
+    assert.equal(response.statusCode, 200);
+  }
+  assert.equal(answerBatches, 4);
+  assert.equal(answers.length, 180);
+  assert.equal(submissions[0].score, 180);
+  assert.equal(submissions[0].percentage, 100);
+  assert.equal(history.length, 1);
+});
+
+test('partial retries replace only the supplied answers and never double count duplicate IDs', async () => {
+  quiz.questionSets[0].questions.push({ id: 'second-question', type: 'multiple-choice', correctAnswer: 'Right', points: 2 });
+  quiz.totalPoints = quiz.questionSets[0].totalPoints = 4;
+  await start();
+  assert.equal((await submit(1, false)).statusCode, 200);
+  const firstId = answers[0].id;
+  const response = await call('post', '/quiz/:quizId/submit', { questionSetOrder: 1, isFinalSubmission: false,
+    answers: [{ questionId: 'second-question', answer: 'Wrong' }, { questionId: 'second-question', answer: 'Right' }] });
+  assert.equal(response.statusCode, 200);
+  assert.equal(response.body.submission.overallScore, 4);
+  assert.equal(answers.length, 2);
+  assert.equal(answers[0].id, firstId);
+  assert.equal(setSubmissions.length, 1);
+  assert.equal((await call('post', '/quiz/:quizId/submit', { questionSetOrder: 1, isFinalSubmission: true, answers: [] })).statusCode, 200);
+  assert.equal(history[0].score, 4);
+});
+
+test('a failed batch rolls back without losing earlier subjects and can be retried safely', async () => {
+  quiz.questionSets.push({ id: 'set-2', orderNum: 2, totalPoints: 2,
+    questions: [{ id: 'question-2', type: 'multiple-choice', correctAnswer: 'Right', points: 2 }] });
+  quiz.totalPoints = 4;
+  await start();
+  await submit(1, false);
+  bulkFailure = Object.assign(new Error('Invalid prisma.submissionAnswer.createMany() invocation: Transaction not found'), { code: 'P2028' });
+  const failed = await submit(2, true);
+  assert.equal(failed.statusCode, 503);
+  assert.equal(failed.body.code, 'SUBMISSION_BUSY');
+  assert.doesNotMatch(JSON.stringify(failed.body), /prisma|Transaction not found/);
+  assert.equal(answers.length, 1);
+  assert.equal(submissions[0].score, 2);
+  assert.equal(assignment.status, 'in-progress');
+  assert.equal(history.length, 0);
+  bulkFailure = null;
+  assert.equal((await submit(2, true)).statusCode, 200);
+  assert.equal(submissions[0].score, 4);
+  assert.equal(answers.length, 2);
+  assert.equal(history.length, 1);
+});
+
+test('a failed replacement preserves the previous answer and score until a retry commits', async () => {
+  await start(); await submit(1, false);
+  const previous = structuredClone(answers);
+  bulkFailure = Object.assign(new Error('Transaction expired'), { code: 'P2028' });
+  assert.equal((await submit(1, false, 'Wrong')).statusCode, 503);
+  assert.deepEqual(answers, previous);
+  assert.equal(submissions[0].score, 2);
+  bulkFailure = null;
+  assert.equal((await submit(1, true, 'Wrong')).statusCode, 200);
+  assert.equal(answers.length, 1); assert.equal(answers[0].id, previous[0].id);
+  assert.equal(submissions[0].score, 0); assert.equal(history.length, 1);
+});
+
+test('foreign question IDs and malformed submissions are rejected without recording a result', async () => {
+  await start();
+  for (const body of [
+    { questionSetOrder: '1', answers: [] }, { questionSetOrder: 1, answers: [], isFinalSubmission: 'false' },
+    { questionSetOrder: 1, answers: [null] },
+    { questionSetOrder: 1, answers: [{ questionId: 'foreign', answer: 'Right' }] },
+  ]) assert.equal((await call('post', '/quiz/:quizId/submit', body)).statusCode, 400);
+  assert.equal(submissions.length, 0); assert.equal(answers.length, 0); assert.equal(history.length, 0);
 });
 
 test('inactive and unassigned mocks cannot be started or retaken', async () => {
@@ -234,6 +354,15 @@ function useSubjectPool() {
   quiz.totalPoints = 12;
 }
 const select = (questionSetOrder) => call('post', '/quiz/:quizId/set-question-order', { questionSetOrder });
+
+test('each selected subject delivers its own snapshot question IDs for submission', async () => {
+  useSubjectPool(); await select([1, 2, 3, 5]); await start();
+  for (const order of [1, 2, 3, 5]) {
+    const response = await call('get', '/quiz/:quizId/question-set/:questionSetOrder', {}, { questionSetOrder: String(order) });
+    assert.equal(response.statusCode, 200);
+    assert.deepEqual(response.body.questionSet.questions.map((question) => question.id), [`question-${order}`]);
+  }
+});
 
 test('a pool mock requires English and three distinct available subjects before it can start', async () => {
   useSubjectPool();

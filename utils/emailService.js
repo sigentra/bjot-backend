@@ -5,8 +5,12 @@ const nodemailer = require('nodemailer');
 // Configure your email transporter
 const transporter = nodemailer.createTransport({
   host: process.env.SMTP_HOST,        // e.g., 'smtp.gmail.com'
-  port: process.env.SMTP_PORT || 587, // Usually 587 for TLS
-  secure: false,                       // true for 465, false for other ports
+  port: Number(process.env.SMTP_PORT || 587),
+  secure: Number(process.env.SMTP_PORT || 587) === 465,
+  dnsTimeout: 5000,
+  connectionTimeout: 5000,
+  greetingTimeout: 5000,
+  socketTimeout: 5000,
   auth: {
     user: process.env.SMTP_USER,      // Your email address
     pass: process.env.SMTP_PASS,      // Your email password or app password
@@ -201,7 +205,50 @@ const verifyEmailConfig = async () => {
   }
 };
 
+const escapeHtml = (value) => String(value).replace(/[&<>"']/g, (char) => ({
+  '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+}[char]));
+
+/** Send the receipt and next steps only after the server has fulfilled a payment. */
+const sendPremiumOnboardingEmail = async ({ payment, name, planName, whatsappUrl, supportNumber }) => {
+  const amount = new Intl.NumberFormat('en-NG', { style: 'currency', currency: payment.currency }).format(payment.amount / 100);
+  const date = (value) => new Intl.DateTimeFormat('en-GB', {
+    dateStyle: 'long', timeStyle: 'short', timeZone: 'Africa/Lagos',
+  }).format(new Date(value));
+  const receipt = [
+    ['Receipt reference', payment.reference],
+    ['Plan', planName],
+    ['Amount paid', amount],
+    ['Payment date (Lagos)', date(payment.paidAt || payment.fulfilledAt)],
+    ['Access until (Lagos)', date(payment.expiresAt)],
+  ];
+  const greeting = `Hello ${name || 'Student'},`;
+  const intro = 'Thank you for your payment. Your BJOT premium payment is confirmed.';
+  const nextSteps = 'To complete your onboarding, message BJOT support on WhatsApp using the link below. Your message already includes your receipt reference. Send it to get help joining the BJOT class groups and other channels included in your plan, and receive instructions for the next stages.';
+  return transporter.sendMail({
+    from: `"BJOT Support" <${process.env.SMTP_USER}>`,
+    to: payment.email,
+    subject: 'Your BJOT payment receipt and premium onboarding',
+    // Stable across retries; SMTP cannot guarantee exactly-once delivery.
+    messageId: `<${payment.reference}.onboarding@bjotofficial.com>`,
+    text: `${greeting}\n\n${intro}\n\n${receipt.map(([label, value]) => `${label}: ${value}`).join('\n')}\n\nNext steps\n${nextSteps}\n\nContinue on WhatsApp: ${whatsappUrl}\nSupport number: +${supportNumber}\n\nKeep this email as your payment receipt.\n\nBJOT Support`,
+    html: `<!DOCTYPE html><html><body style="margin:0;background:#f6f4ee;font-family:Arial,sans-serif;color:#0f3d2c;line-height:1.6">
+      <div style="max-width:600px;margin:24px auto;padding:28px;background:#fff;border-radius:16px">
+        <h1 style="font-size:24px">Welcome to BJOT Premium</h1>
+        <p>${escapeHtml(greeting)}</p><p>${escapeHtml(intro)}</p>
+        <h2 style="font-size:18px">Your payment receipt</h2>
+        <dl>${receipt.map(([label, value]) => `<dt style="font-weight:bold">${escapeHtml(label)}</dt><dd style="margin:0 0 12px;overflow-wrap:anywhere">${escapeHtml(value)}</dd>`).join('')}</dl>
+        <h2 style="font-size:18px">Complete your onboarding</h2><p>${escapeHtml(nextSteps)}</p>
+        <p><a href="${escapeHtml(whatsappUrl)}" style="display:inline-block;background:#0f3d2c;color:#fff;padding:12px 24px;border-radius:8px;text-decoration:none">Continue on WhatsApp</a></p>
+        <p>Support number: +${escapeHtml(supportNumber)}</p>
+        <p>If the button does not open, use this link:<br><a href="${escapeHtml(whatsappUrl)}" style="overflow-wrap:anywhere">${escapeHtml(whatsappUrl)}</a></p>
+        <p>Keep this email as your payment receipt.</p><p>BJOT Support</p>
+      </div></body></html>`,
+  });
+};
+
 module.exports = {
+  sendPremiumOnboardingEmail,
   sendAccessCodeEmail,
   sendBulkWelcomeEmails,
   verifyEmailConfig,

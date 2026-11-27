@@ -39,6 +39,8 @@ function transactionLocks(database, onOptions = () => {}) {
         await acquire(owner, `advisory:${values[0]}`, 'exclusive');
       } else if (sql.includes('FROM quizzes')) {
         await acquire(owner, `quiz:${values[0]}`, sql.includes('FOR SHARE') ? 'shared' : 'exclusive');
+      } else if (sql.includes('FROM assigned_quizzes')) {
+        await acquire(owner, `assignment:${values[0]}:${values[1]}`, 'exclusive');
       } else throw new Error(`Unsupported test SQL: ${sql}`);
       return database.$queryRaw?.(parts, ...values) || [];
     };

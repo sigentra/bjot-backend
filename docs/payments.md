@@ -4,7 +4,7 @@ The pricing page sends students to `/billing`, preserving their chosen plan thro
 
 ## Deployment
 
-1. Apply `prisma/migrations/20261103000000_add_payments/migration.sql` through the existing Prisma migration workflow (`npx prisma migrate deploy` on an already baselined database). Back up production before applying database changes. Generate the client with `npx prisma generate`. Deploy backend and student app together after the migration.
+1. Apply pending migrations, including `20261103000000_add_payments` and `20261127000000_payment_onboarding_email`, through the existing Prisma migration workflow (`npx prisma migrate deploy` on an already baselined database). Back up production before applying database changes. Generate the client with `npx prisma generate`. Deploy backend and student app together after the migration.
 2. Configure the backend environment:
 
    ```dotenv
@@ -13,6 +13,12 @@ The pricing page sends students to `/billing`, preserving their chosen plan thro
    BACHS_WEBHOOK_SECRET=REPLACE_WITH_ENDPOINT_SIGNING_SECRET
    STUDENT_APP_URL=https://your-student-app.example
    PRO_MAX_EXPIRES_AT=2027-03-31T23:00:00.000Z
+   SMTP_HOST=your-smtp-host
+   SMTP_PORT=587
+   SMTP_USER=your-verified-sender@example.com
+   SMTP_PASS=REPLACE_IN_SECRET_STORE
+   # Optional override; otherwise uses the admin-managed website contact.
+   SUPPORT_WHATSAPP_NUMBER=2349164896938
    ```
 
    `STUDENT_APP_URL` is the publicly reachable HTTPS origin of quiztaker-bjot. Bachs rejects localhost/private return URLs; use a public HTTPS development tunnel for sandbox checkout. Keep Bachs keys exclusively in the backend. The student app continues to use its server-only `BACKEND_URL` ending in `/api`.
@@ -52,6 +58,18 @@ Signed Bachs webhooks and authenticated callback verification both retrieve the 
 A transaction locks the student row, re-reads the payment, and records access plus fulfillment atomically. Duplicate callbacks/events cannot extend access twice. Recent initialization retries reuse the persisted checkout and Bachs idempotency key. Browser redirects alone never grant access.
 
 If Bachs is unavailable, users can retry verification; webhooks return a retryable error. Expired or cancelled checkouts are marked failed and may be replaced. Historical paid receipts remain stored even after access expires. Payments for Pro Max confirmed after its cutoff also require staff reconciliation; expired access is never presented as a successful activation. If an old lower-tier checkout is paid after a newer higher tier, access is not downgraded: the API reports a conflict for staff reconciliation/refund in Bachs. Mismatched payment data also requires staff investigation. Refund and dispute handling is manual; this integration does not automatically revoke a refunded entitlement.
+
+## Premium receipt and onboarding
+
+After a verified payment is fulfilled, both webhook and callback reconciliation attempt an onboarding email to the email saved on that payment. The HTML and plain-text email include the plan, amount, Lagos payment/access dates, and BJOT receipt reference. Its WhatsApp link opens a message to support with that reference already filled in, requesting help joining the channels included in the student's plan. The student must send the WhatsApp message. No group invitations or WhatsApp messages are sent automatically.
+
+The support number comes from `SUPPORT_WHATSAPP_NUMBER` if set, otherwise the admin-managed landing-page WhatsApp/phone contact, falling back to the app's existing `+234 916 489 6938`. Use international format with country code. SMTP uses implicit TLS on port 465 and STARTTLS on port 587. Configure a verified sender in `SMTP_USER` and its credentials in the deployment environment.
+
+Email is sent after the access transaction commits. `onboarding_email_sent_at` records successful SMTP acceptance; a five-minute `onboarding_email_started_at` lease prevents concurrent sends and allows recovery after a process crash. SMTP failures do not roll back paid access: callback verification still reports payment success and supplies a WhatsApp link while the email is pending. The confirmation page displays the delivery state and receipt reference. Webhooks return 503 for pending email delivery so provider retries can recover it. Duplicate successful callbacks/webhooks skip email delivery.
+
+For recovery after provider retries are exhausted, schedule `npm run payments:retry-onboarding` in the backend environment, or run it manually. Each invocation retries up to 100 fulfilled, unsent payments, oldest updated first; nonzero exit means some remain pending. For one receipt use `npm run payments:retry-onboarding -- --reference bjot-UUID`. This command sends real email, including to historical fulfilled payments without a sent timestamp. No retry schedule or historical backfill is automatically enabled by this code change. Running the scheduled command is recommended so recovery does not depend on a student reopening the callback or the provider retry window.
+
+An SMTP acceptance followed by a crash before recording the sent timestamp can cause a duplicate on retry; the stable Message-ID helps identify it but cannot guarantee exactly-once SMTP delivery. SMTP acceptance also does not establish inbox delivery; monitor bounces through the mail provider.
 
 ## References
 
