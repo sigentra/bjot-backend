@@ -1,6 +1,8 @@
 const express = require('express');
 const { verifyAdmin } = require('../middleware/auth');
 const prisma = require('../utils/database');
+const { subscriptionFor } = require('../utils/subscriptions');
+const { ATTENDANCE_BENCHMARK, attendanceBenchmarkStatus, attendanceSessionExpiresAt, attendanceSessionState, attendanceStudentWhere, summarizeAttendance, withAttendanceCounts } = require('../utils/attendance');
 
 const router = express.Router();
 const departments = ['Sciences', 'Arts', 'Commercial'];
@@ -12,6 +14,7 @@ function parseDate(value) {
 }
 
 function serializeSession(session) {
+  session = attendanceSessionState(session);
   return {
     _id: session.id,
     department: session.department,
@@ -38,6 +41,8 @@ function serializeSession(session) {
     absentCount: session.absentCount,
     createdBy: session.createdById,
     createdAt: session.createdAt,
+    expiresAt: session.expiresAt,
+    autoClosesAt: session.autoClosesAt,
     updatedAt: session.updatedAt,
   };
 }
@@ -57,23 +62,36 @@ router.get('/analytics/department/:department', async (req, res) => {
     (startDate && endDate && startDate > endDate)) {
     return res.status(400).json({ success: false, message: 'Enter a valid department and date range' });
   }
+  const benchmarkStart = parseDate(ATTENDANCE_BENCHMARK.startDate);
+  const effectiveStart = startDate && startDate > benchmarkStart ? startDate : benchmarkStart;
+  if (endDate && endDate < benchmarkStart) {
+    return res.status(400).json({ success: false, message: `Attendance assessment starts on ${ATTENDANCE_BENCHMARK.startDate}` });
+  }
   try {
+    const now = new Date();
+    const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Lagos' }).format(now);
+    const todayDate = parseDate(today);
+    const effectiveEnd = endDate && endDate < todayDate ? endDate : todayDate;
+    if (effectiveStart > effectiveEnd) {
+      return res.status(400).json({ success: false, message: 'Choose an assessment start date no later than today' });
+    }
     const [students, sessions] = await Promise.all([
       prisma.quizTaker.findMany({
-        where: { department, isActive: true },
+        where: attendanceStudentWhere({ department }),
         select: { id: true, name: true, email: true, accountType: true, questionSets: { select: { questionSetId: true } } },
       }),
       prisma.attendanceSession.findMany({
         where: {
           department,
-          ...((startDate || endDate) ? { date: { ...(startDate ? { gte: startDate } : {}), ...(endDate ? { lte: endDate } : {}) } } : {}),
+          date: { gte: effectiveStart, lte: effectiveEnd },
         },
-        select: { id: true, questionSetId: true, records: { select: { studentId: true, status: true, isLate: true } } },
+        include: { records: { select: { studentId: true, status: true, isLate: true } } },
       }),
     ]);
+    const completedSessions = sessions.filter((session) => attendanceSessionState(session, now).status === 'completed');
     const rows = students.map((student) => {
       const subjects = new Set(student.questionSets.map((item) => item.questionSetId));
-      const eligible = sessions.filter((session) => subjects.has(session.questionSetId));
+      const eligible = completedSessions.filter((session) => subjects.has(session.questionSetId));
       const records = eligible.flatMap((session) => session.records.filter((record) => record.studentId === student.id));
       const present = records.filter((record) => record.status === 'present').length;
       const excused = records.filter((record) => record.status === 'excused').length;
@@ -84,19 +102,22 @@ router.get('/analytics/department/:department', async (req, res) => {
         absent: Math.max(0, totalClasses - present - excused),
         late: records.filter((record) => record.isLate).length,
         attendanceRate: totalClasses ? Number(((present / totalClasses) * 100).toFixed(1)) : 0,
+        benchmarkStatus: attendanceBenchmarkStatus(present, totalClasses),
       };
     });
-    const average = rows.length ? rows.reduce((sum, row) => sum + row.attendanceRate, 0) / rows.length : 0;
+    const assessed = rows.filter((row) => row.totalClasses > 0);
+    const average = assessed.length ? assessed.reduce((sum, row) => sum + row.attendanceRate, 0) / assessed.length : 0;
     return res.json({ success: true, data: {
       department,
+      benchmark: ATTENDANCE_BENCHMARK,
       statistics: {
         totalStudents: rows.length,
         averageAttendanceRate: average.toFixed(1),
-        atRiskStudents: rows.filter((row) => row.totalClasses && row.attendanceRate < 75).length,
-        perfectAttendance: rows.filter((row) => row.totalClasses && row.attendanceRate === 100).length,
+        atRiskStudents: rows.filter((row) => row.benchmarkStatus === 'below-benchmark').length,
+        perfectAttendance: rows.filter((row) => row.totalClasses && row.present === row.totalClasses).length,
       },
       students: rows,
-      dateRange: { startDate: startDate ? req.query.startDate : null, endDate: endDate ? req.query.endDate : null },
+      dateRange: { startDate: effectiveStart.toISOString().slice(0, 10), endDate: effectiveEnd.toISOString().slice(0, 10) },
     } });
   } catch (error) {
     return sendError(res, error, 'Unable to load attendance analytics');
@@ -111,7 +132,7 @@ router.get('/sessions', async (req, res) => {
       where: { date }, orderBy: [{ department: 'asc' }, { scheduledStartTime: 'asc' }],
     });
     const data = Object.fromEntries(departments.map((department) => [department, []]));
-    for (const session of sessions) {
+    for (const session of await withAttendanceCounts(prisma, sessions)) {
       if (data[session.department]) data[session.department].push(serializeSession(session));
     }
     return res.json({ success: true, data });
@@ -146,7 +167,7 @@ router.post('/sessions/create', async (req, res) => {
       const key = `${item.questionSetId}:${item.startTime}:${item.endTime}`;
       if (existingKeys.has(key)) continue;
       const totalStudents = await prisma.quizTaker.count({
-        where: { department, isActive: true, questionSets: { some: { questionSetId: item.questionSetId } } },
+        where: attendanceStudentWhere({ department, questionSetId: item.questionSetId }),
       });
       created.push(await prisma.attendanceSession.create({ data: {
         department, date, questionSetId: item.questionSetId, questionSetTitle: item.questionSetTitle,
@@ -165,10 +186,14 @@ router.patch('/sessions/:sessionId/:action', async (req, res) => {
   const { sessionId, action } = req.params;
   if (!['open', 'close'].includes(action)) return res.status(404).json({ success: false, message: 'Unknown attendance action' });
   try {
-    const session = await prisma.attendanceSession.findUnique({ where: { id: sessionId } });
-    if (!session) return res.status(404).json({ success: false, message: 'Session not found' });
+    const savedSession = await prisma.attendanceSession.findUnique({ where: { id: sessionId } });
+    if (!savedSession) return res.status(404).json({ success: false, message: 'Session not found' });
+    const [session] = await withAttendanceCounts(prisma, [savedSession]);
 
     const opening = action === 'open';
+    if (opening && new Date() >= attendanceSessionExpiresAt(session)) {
+      return res.status(409).json({ success: false, message: 'This attendance session ended three hours after creation and cannot be reopened' });
+    }
     if (session.windowIsOpen === opening) return res.json({ success: true, data: serializeSession(session) });
     const durationMinutes = req.body?.durationMinutes;
     const bufferMinutes = req.body?.bufferMinutes;
@@ -180,9 +205,10 @@ router.patch('/sessions/:sessionId/:action', async (req, res) => {
     const updated = await prisma.attendanceSession.update({
       where: { id: sessionId },
       data: {
+        totalStudents: session.totalStudents, presentCount: session.presentCount, absentCount: session.absentCount,
         windowIsOpen: opening,
         ...(opening ? {
-          windowOpenedAt: now, windowOpenedById: req.admin.id, status: 'ongoing',
+          windowOpenedAt: now, windowOpenedById: req.admin.id, windowClosedAt: null, windowClosedById: null, status: 'ongoing',
           windowDurationMinutes: durationMinutes ?? session.windowDurationMinutes,
           windowBufferMinutes: bufferMinutes ?? session.windowBufferMinutes,
         } : { windowClosedAt: now, windowClosedById: req.admin.id, status: 'completed' }),
@@ -204,9 +230,15 @@ router.post('/sessions/:sessionId/students/:studentId/mark', async (req, res) =>
   }
   try {
     const session = await prisma.attendanceSession.findUnique({ where: { id: sessionId } });
-    const student = await prisma.quizTaker.findUnique({ where: { id: studentId } });
+    const student = await prisma.quizTaker.findUnique({
+      where: { id: studentId }, include: { questionSets: { select: { questionSetId: true } } },
+    });
     if (!session || !student || student.department !== session.department) {
       return res.status(404).json({ success: false, message: 'Session or student not found' });
+    }
+    if (!student.isActive || subscriptionFor(student).accountType !== 'premium' ||
+      !student.questionSets.some((item) => item.questionSetId === session.questionSetId)) {
+      return res.status(403).json({ success: false, message: 'Attendance is only available for active premium students enrolled in this class' });
     }
     const record = await prisma.attendanceRecord.upsert({
       where: { unique_session_student: { sessionId, studentId } },
@@ -216,9 +248,9 @@ router.post('/sessions/:sessionId/students/:studentId/mark', async (req, res) =>
       },
       update: { status, markedBy: 'admin', adminId: req.admin.id, markedAt: new Date(), notes: notes || '' },
     });
-    const presentCount = await prisma.attendanceRecord.count({ where: { sessionId, status: 'present' } });
+    const [{ totalStudents, presentCount, absentCount }] = await withAttendanceCounts(prisma, [session]);
     await prisma.attendanceSession.update({
-      where: { id: sessionId }, data: { presentCount, absentCount: Math.max(0, session.totalStudents - presentCount) },
+      where: { id: sessionId }, data: { totalStudents, presentCount, absentCount },
     });
     return res.json({ success: true, data: { ...record, _id: record.id } });
   } catch (error) {
@@ -235,19 +267,19 @@ router.get('/sessions/:sessionId/attendance', async (req, res) => {
     if (!session) return res.status(404).json({ success: false, message: 'Session not found' });
 
     const students = await prisma.quizTaker.findMany({
-      where: { department: session.department, isActive: true, questionSets: { some: { questionSetId: session.questionSetId } } },
+      where: attendanceStudentWhere({ department: session.department, questionSetId: session.questionSetId }),
       select: { id: true, name: true, email: true, department: true, accountType: true, isActive: true },
     });
-    const marked = new Set(session.records.map((record) => record.studentId));
-    const presentRecords = session.records.map((record) => ({
+    const { records, counts } = summarizeAttendance(students, session.records);
+    const marked = new Set(records.map((record) => record.studentId));
+    const presentRecords = records.map((record) => ({
       ...record, _id: record.id, session: record.sessionId, student: record.studentId, admin: record.adminId,
     }));
     const absentStudents = students.filter((student) => !marked.has(student.id)).map((student) => ({ ...student, _id: student.id }));
-    const present = session.records.filter((record) => record.status === 'present').length;
-    const absent = students.length - present - session.records.filter((record) => record.status === 'excused').length;
+    const { totalStudents: total, presentCount: present, absentCount: absent } = counts;
     return res.json({ success: true, data: {
-      session: serializeSession(session), presentRecords, absentStudents,
-      statistics: { total: students.length, present, absent: Math.max(0, absent), percentage: students.length ? ((present / students.length) * 100).toFixed(1) : '0' },
+      session: serializeSession({ ...session, ...counts }), presentRecords, absentStudents,
+      statistics: { total, present, absent, percentage: total ? ((present / total) * 100).toFixed(1) : '0' },
     } });
   } catch (error) {
     return sendError(res, error, 'Unable to load session attendance');

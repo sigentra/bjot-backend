@@ -1,6 +1,7 @@
 const express = require('express');
 const { verifyQuizTaker } = require('../middleware/auth');
 const prisma = require('../utils/database');
+const { attendanceSessionState, withAttendanceCounts } = require('../utils/attendance');
 
 const router = express.Router();
 
@@ -14,6 +15,7 @@ function lagosToday() {
 }
 
 function serializeSession(session) {
+  session = attendanceSessionState(session);
   return {
     _id: session.id, department: session.department,
     questionSet: session.questionSetId, questionSetTitle: session.questionSetTitle,
@@ -26,7 +28,7 @@ function serializeSession(session) {
     },
     status: session.status, totalStudents: session.totalStudents,
     presentCount: session.presentCount, absentCount: session.absentCount,
-    createdBy: session.createdById, createdAt: session.createdAt, updatedAt: session.updatedAt,
+    createdBy: session.createdById, createdAt: session.createdAt, expiresAt: session.expiresAt, autoClosesAt: session.autoClosesAt, updatedAt: session.updatedAt,
     windowHistory: [],
   };
 }
@@ -91,7 +93,7 @@ router.get('/classes/today', async (req, res) => {
         include: { weeklyClasses: true, overrides: { where: { date } } },
       }),
     ]);
-    const classes = sessions.map((session) => {
+    const classes = (await withAttendanceCounts(prisma, sessions)).map((session) => {
       const record = session.records[0];
       return {
         ...serializeSession(session),
@@ -142,10 +144,11 @@ router.get('/attendance/history', async (req, res) => {
       }) : 0,
       prisma.attendanceRecord.count({ where: { studentId: req.quizTaker.id, status: 'present' } }),
     ]);
+    const sessions = await withAttendanceCounts(prisma, records.map((record) => record.session));
     return res.json({ success: true, data: {
-      records: records.map((record) => ({
+      records: records.map((record, index) => ({
         ...record, _id: record.id, student: record.studentId,
-        session: serializeSession(record.session), admin: record.adminId,
+        session: serializeSession(sessions[index]), admin: record.adminId,
       })),
       pagination: { total, limit, skip },
       statistics: {
@@ -161,17 +164,13 @@ router.get('/attendance/history', async (req, res) => {
 router.post('/sessions/:sessionId/mark', async (req, res) => {
   try {
     const student = await studentContext(req.quizTaker.id);
-    const session = await prisma.attendanceSession.findUnique({ where: { id: req.params.sessionId } });
+    const savedSession = await prisma.attendanceSession.findUnique({ where: { id: req.params.sessionId } });
+    const session = savedSession && attendanceSessionState(savedSession);
     if (!student || !session || student.department !== session.department || !student.subjectIds.includes(session.questionSetId)) {
       return res.status(404).json({ success: false, message: 'Class session not found' });
     }
     if (session.date.toISOString().slice(0, 10) !== lagosToday().value || !session.windowIsOpen || !session.windowOpenedAt) {
       return res.status(409).json({ success: false, message: 'The attendance window is closed' });
-    }
-    const now = new Date();
-    const minutesElapsed = (now.getTime() - session.windowOpenedAt.getTime()) / 60000;
-    if (minutesElapsed > session.windowDurationMinutes) {
-      return res.status(409).json({ success: false, message: 'The attendance window has expired' });
     }
     const existing = await prisma.attendanceRecord.findUnique({
       where: { unique_session_student: { sessionId: session.id, studentId: student.id } },
@@ -179,15 +178,20 @@ router.post('/sessions/:sessionId/mark', async (req, res) => {
     if (existing) return res.status(409).json({ success: false, message: 'Attendance has already been marked' });
 
     const identity = await prisma.quizTaker.findUnique({ where: { id: student.id }, select: { name: true, email: true } });
+    const now = new Date();
+    if (!attendanceSessionState(savedSession, now).windowIsOpen) {
+      return res.status(409).json({ success: false, message: 'The attendance window has expired' });
+    }
+    const minutesElapsed = (now.getTime() - session.windowOpenedAt.getTime()) / 60000;
     const record = await prisma.attendanceRecord.create({ data: {
       sessionId: session.id, studentId: student.id, studentName: identity.name || identity.email,
       studentEmail: identity.email, department: session.department, status: 'present',
       markedBy: 'student', markedAt: now, isLate: minutesElapsed > session.windowBufferMinutes,
       minutesLate: Math.max(0, Math.floor(minutesElapsed - session.windowBufferMinutes)),
     } });
-    const presentCount = await prisma.attendanceRecord.count({ where: { sessionId: session.id, status: 'present' } });
+    const [{ totalStudents, presentCount, absentCount }] = await withAttendanceCounts(prisma, [session]);
     await prisma.attendanceSession.update({
-      where: { id: session.id }, data: { presentCount, absentCount: Math.max(0, session.totalStudents - presentCount) },
+      where: { id: session.id }, data: { totalStudents, presentCount, absentCount },
     });
     return res.json({ success: true, data: { ...record, _id: record.id } });
   } catch (error) {
