@@ -1,12 +1,17 @@
 const ATTENDANCE_BENCHMARK = { passPercentage: 70, startDate: '2026-11-30' };
 const SESSION_LIFETIME_MS = 3 * 60 * 60 * 1000;
+const restartHistory = { where: { action: 'restarted' }, orderBy: { timestamp: 'desc' }, take: 1 };
 
 function attendanceSessionExpiresAt(session) {
-  return new Date(new Date(session.createdAt).getTime() + SESSION_LIFETIME_MS);
+  const startedAt = (session.windowHistory || []).reduce((latest, event) =>
+    event.action === 'restarted' ? Math.max(latest, new Date(event.timestamp).getTime()) : latest,
+  new Date(session.createdAt).getTime());
+  return new Date(startedAt + SESSION_LIFETIME_MS);
 }
 
 // Derive closure from timestamps on every read and write. This also works when
-// the server is asleep at the deadline; reopening never resets creation time.
+// the server is asleep at the deadline. Only an explicit admin restart starts a
+// fresh lifetime; ordinary reopening preserves the existing deadline.
 function attendanceSessionState(session, now = new Date()) {
   const expiresAt = attendanceSessionExpiresAt(session);
   const windowEndsAt = session.windowIsOpen && session.windowOpenedAt
@@ -92,4 +97,4 @@ async function withAttendanceCounts(db, sessions, now = new Date()) {
   });
 }
 
-module.exports = { ATTENDANCE_BENCHMARK, SESSION_LIFETIME_MS, attendanceSessionExpiresAt, attendanceSessionState, attendanceBenchmarkStatus, attendanceStudentWhere, summarizeAttendance, withAttendanceCounts };
+module.exports = { ATTENDANCE_BENCHMARK, SESSION_LIFETIME_MS, restartHistory, attendanceSessionExpiresAt, attendanceSessionState, attendanceBenchmarkStatus, attendanceStudentWhere, summarizeAttendance, withAttendanceCounts };

@@ -1,7 +1,7 @@
 const express = require('express');
 const { verifyQuizTaker } = require('../middleware/auth');
 const prisma = require('../utils/database');
-const { attendanceSessionState, withAttendanceCounts } = require('../utils/attendance');
+const { restartHistory, attendanceSessionState, withAttendanceCounts } = require('../utils/attendance');
 
 const router = express.Router();
 
@@ -85,7 +85,7 @@ router.get('/classes/today', async (req, res) => {
     const [sessions, schedule] = await Promise.all([
       prisma.attendanceSession.findMany({
         where: { date, department: student.department, questionSetId: { in: student.subjectIds } },
-        include: { records: { where: { studentId: student.id } } },
+        include: { records: { where: { studentId: student.id } }, windowHistory: restartHistory },
         orderBy: { scheduledStartTime: 'asc' },
       }),
       prisma.schedule.findUnique({
@@ -135,7 +135,7 @@ router.get('/attendance/history', async (req, res) => {
     const student = await studentContext(req.quizTaker.id);
     const [records, total, totalClasses, present] = await Promise.all([
       prisma.attendanceRecord.findMany({
-        where: { studentId: req.quizTaker.id }, include: { session: true },
+        where: { studentId: req.quizTaker.id }, include: { session: { include: { windowHistory: restartHistory } } },
         orderBy: { markedAt: 'desc' }, take: limit, skip,
       }),
       prisma.attendanceRecord.count({ where: { studentId: req.quizTaker.id } }),
@@ -164,7 +164,7 @@ router.get('/attendance/history', async (req, res) => {
 router.post('/sessions/:sessionId/mark', async (req, res) => {
   try {
     const student = await studentContext(req.quizTaker.id);
-    const savedSession = await prisma.attendanceSession.findUnique({ where: { id: req.params.sessionId } });
+    const savedSession = await prisma.attendanceSession.findUnique({ where: { id: req.params.sessionId }, include: { windowHistory: restartHistory } });
     const session = savedSession && attendanceSessionState(savedSession);
     if (!student || !session || student.department !== session.department || !student.subjectIds.includes(session.questionSetId)) {
       return res.status(404).json({ success: false, message: 'Class session not found' });

@@ -28,8 +28,11 @@ function matches(row, where = {}) {
 }
 
 function sessionResult(session, args = {}) {
+  if (!session) return session;
+  const { windowHistory, ...fields } = session;
   return session && {
-    ...session,
+    ...fields,
+    ...(args.include?.windowHistory ? { windowHistory } : {}),
     records: records.filter((record) => record.sessionId === session.id && matches(record, args.include?.records?.where)),
   };
 }
@@ -52,8 +55,10 @@ const db = {
     update: async ({ where, data }) => {
       writes++;
       const { windowHistory, ...fields } = data;
-      const session = sessions.find((item) => item.id === where.id);
+      const session = sessions.find((item) => matches(item, where));
+      if (!session) throw Object.assign(new Error('Session changed'), { code: 'P2025' });
       Object.assign(session, fields);
+      session.updatedAt = new Date();
       if (windowHistory) session.windowHistory.push(windowHistory.create);
       return session;
     },
@@ -62,7 +67,7 @@ const db = {
     findMany: async ({ where, include, skip = 0, take }) => {
       const found = records.filter((record) => matches(record, where)).slice(skip, take === undefined ? undefined : skip + take);
       return found.map((record) => include?.session
-        ? { ...record, session: sessions.find((session) => session.id === record.sessionId) }
+        ? { ...record, session: sessionResult(sessions.find((session) => session.id === record.sessionId), include.session) }
         : record);
     },
     findUnique: async ({ where }) => records.find((record) => matches(record, where.unique_session_student)) || null,
@@ -117,6 +122,7 @@ beforeEach(() => {
     windowIsOpen: true, windowOpenedAt: new Date(Date.now() - 5 * 60000), windowDurationMinutes: 30,
     windowBufferMinutes: 15, windowHistory: [], status: 'ongoing', createdById: 'admin',
     createdAt: new Date(Date.now() - 10 * 60000),
+    updatedAt: new Date(Date.now() - 10 * 60000),
     totalStudents: 50, presentCount: 20, absentCount: 30,
   }];
   records = [
@@ -352,6 +358,82 @@ test('70 percent passes, lower rates fail without rounding, and students with no
   assert.equal(attendanceBenchmarkStatus(6, 10), 'below-benchmark');
   assert.equal(attendanceBenchmarkStatus(3498, 5000), 'below-benchmark');
   assert.equal(attendanceBenchmarkStatus(0, 0), 'pending');
+});
+
+test('an admin starts a fresh three-hour window for only the selected expired class, retaining its records and creation time', async () => {
+  sessions[0].createdAt = new Date(Date.now() - 12 * 60 * 60000);
+  sessions.push({ ...structuredClone(sessions[0]), id: 'untouched' });
+  const originalCreatedAt = sessions[0].createdAt.getTime();
+  const otherSession = structuredClone(sessions[1]);
+  const existingRecords = structuredClone(records);
+  const res = await call(adminRouter, 'patch', '/sessions/:sessionId/:action', { params: { sessionId: 'session', action: 'restart' } });
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.data.status, 'ongoing');
+  assert.equal(res.body.data.attendanceWindow.isOpen, true);
+  assert.equal(res.body.data.attendanceWindow.durationMinutes, 180);
+  assert.equal(res.body.data.expiresAt - res.body.data.attendanceWindow.openedAt, SESSION_LIFETIME_MS);
+  assert.equal(sessions[0].createdAt.getTime(), originalCreatedAt);
+  assert.deepEqual(sessions[1], otherSession);
+  assert.deepEqual(records, existingRecords);
+  assert.equal(sessions.length, 2, 'restarting does not double-count the class');
+  assert.deepEqual(sessions[0].windowHistory.at(-1), { action: 'restarted', timestamp: res.body.data.attendanceWindow.openedAt, adminId: 'admin' });
+  assertCounts(res.body.data);
+
+  const list = await call(adminRouter, 'get', '/sessions', { query: { date: today } });
+  const detail = await call(adminRouter, 'get', '/sessions/:sessionId/attendance', { params: { sessionId: 'session' } });
+  const classes = await callStudent('get', '/classes/today', 'premium-present');
+  const history = await callStudent('get', '/attendance/history', 'premium-present');
+  for (const session of [list.body.data.Sciences[0], detail.body.data.session, classes.body.data.classes[0], history.body.data.records[0].session]) {
+    assert.equal(session.status, 'ongoing');
+    assert.equal(session.expiresAt.getTime(), res.body.data.expiresAt.getTime());
+  }
+  const analytics = await call(adminRouter, 'get', '/analytics/department/:department', { params: { department: 'Sciences' } });
+  assert.equal(analytics.body.data.students.find((student) => student.studentId === 'premium-present').totalClasses, 1,
+    'the restarted class stays out of completed-class assessments while its fresh window is open');
+  const marked = await callStudent('post', '/sessions/:sessionId/mark', 'premium-absent', { params: { sessionId: 'session' } });
+  assert.equal(marked.statusCode, 200);
+  assert.equal(records.length, existingRecords.length + 1);
+  const elapsed = attendanceSessionState(sessions[0], res.body.data.expiresAt);
+  assert.equal(elapsed.status, 'completed');
+  assert.equal(elapsed.windowIsOpen, false);
+});
+
+test('a retry of a fresh-session request does not extend an active window or add audit events', async () => {
+  sessions[0].createdAt = new Date(Date.now() - 12 * 60 * 60000);
+  const request = { params: { sessionId: 'session', action: 'restart' } };
+  const first = await call(adminRouter, 'patch', '/sessions/:sessionId/:action', request);
+  const savedWrites = writes;
+  const second = await call(adminRouter, 'patch', '/sessions/:sessionId/:action', request);
+  assert.equal(first.statusCode, 200);
+  assert.equal(second.statusCode, 200);
+  assert.equal(second.body.data.expiresAt.getTime(), first.body.data.expiresAt.getTime());
+  assert.equal(writes, savedWrites);
+  assert.equal(sessions[0].windowHistory.filter((event) => event.action === 'restarted').length, 1);
+});
+
+test('fresh-session actions reject past and future dates without changing attendance', async () => {
+  for (const offset of [-86400000, 86400000]) {
+    sessions[0].date = new Date(date.getTime() + offset);
+    const res = await call(adminRouter, 'patch', '/sessions/:sessionId/:action', { params: { sessionId: 'session', action: 'restart' } });
+    assert.equal(res.statusCode, 400);
+  }
+  assert.equal(writes, 0);
+});
+
+test('a concurrent session update prevents a stale restart from overwriting the new state', async () => {
+  sessions[0].createdAt = new Date(Date.now() - 12 * 60 * 60000);
+  const update = db.attendanceSession.update;
+  db.attendanceSession.update = async (args) => {
+    sessions[0].updatedAt = new Date(sessions[0].updatedAt.getTime() + 1000);
+    return update(args);
+  };
+  try {
+    const res = await call(adminRouter, 'patch', '/sessions/:sessionId/:action', { params: { sessionId: 'session', action: 'restart' } });
+    assert.equal(res.statusCode, 409);
+    assert.deepEqual(sessions[0].windowHistory, []);
+  } finally {
+    db.attendanceSession.update = update;
+  }
 });
 
 test('admin assessment starts on November 30 and counts only completed eligible classes through today', async () => {

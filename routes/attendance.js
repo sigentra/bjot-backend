@@ -2,7 +2,7 @@ const express = require('express');
 const { verifyAdmin } = require('../middleware/auth');
 const prisma = require('../utils/database');
 const { subscriptionFor } = require('../utils/subscriptions');
-const { ATTENDANCE_BENCHMARK, attendanceBenchmarkStatus, attendanceSessionExpiresAt, attendanceSessionState, attendanceStudentWhere, summarizeAttendance, withAttendanceCounts } = require('../utils/attendance');
+const { ATTENDANCE_BENCHMARK, restartHistory, attendanceBenchmarkStatus, attendanceSessionExpiresAt, attendanceSessionState, attendanceStudentWhere, summarizeAttendance, withAttendanceCounts } = require('../utils/attendance');
 
 const router = express.Router();
 const departments = ['Sciences', 'Arts', 'Commercial'];
@@ -85,7 +85,7 @@ router.get('/analytics/department/:department', async (req, res) => {
           department,
           date: { gte: effectiveStart, lte: effectiveEnd },
         },
-        include: { records: { select: { studentId: true, status: true, isLate: true } } },
+        include: { records: { select: { studentId: true, status: true, isLate: true } }, windowHistory: restartHistory },
       }),
     ]);
     const completedSessions = sessions.filter((session) => attendanceSessionState(session, now).status === 'completed');
@@ -130,6 +130,7 @@ router.get('/sessions', async (req, res) => {
   try {
     const sessions = await prisma.attendanceSession.findMany({
       where: { date }, orderBy: [{ department: 'asc' }, { scheduledStartTime: 'asc' }],
+      include: { windowHistory: restartHistory },
     });
     const data = Object.fromEntries(departments.map((department) => [department, []]));
     for (const session of await withAttendanceCounts(prisma, sessions)) {
@@ -184,26 +185,30 @@ router.post('/sessions/create', async (req, res) => {
 
 router.patch('/sessions/:sessionId/:action', async (req, res) => {
   const { sessionId, action } = req.params;
-  if (!['open', 'close'].includes(action)) return res.status(404).json({ success: false, message: 'Unknown attendance action' });
+  if (!['open', 'close', 'restart'].includes(action)) return res.status(404).json({ success: false, message: 'Unknown attendance action' });
   try {
-    const savedSession = await prisma.attendanceSession.findUnique({ where: { id: sessionId } });
+    const savedSession = await prisma.attendanceSession.findUnique({ where: { id: sessionId }, include: { windowHistory: restartHistory } });
     if (!savedSession) return res.status(404).json({ success: false, message: 'Session not found' });
     const [session] = await withAttendanceCounts(prisma, [savedSession]);
 
-    const opening = action === 'open';
-    if (opening && new Date() >= attendanceSessionExpiresAt(session)) {
-      return res.status(409).json({ success: false, message: 'This attendance session ended three hours after creation and cannot be reopened' });
+    const restarting = action === 'restart';
+    const opening = action !== 'close';
+    const now = new Date();
+    if (restarting && session.date.toISOString().slice(0, 10) !== new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Lagos' }).format(now)) {
+      return res.status(400).json({ success: false, message: 'A fresh session can only be started for today’s classes' });
+    }
+    if (opening && !restarting && now >= attendanceSessionExpiresAt(session)) {
+      return res.status(409).json({ success: false, message: 'This attendance session has expired. Use Start fresh session for today’s class.' });
     }
     if (session.windowIsOpen === opening) return res.json({ success: true, data: serializeSession(session) });
-    const durationMinutes = req.body?.durationMinutes;
+    const durationMinutes = restarting ? 180 : req.body?.durationMinutes;
     const bufferMinutes = req.body?.bufferMinutes;
     if (opening && ((durationMinutes !== undefined && (!Number.isInteger(durationMinutes) || durationMinutes < 1 || durationMinutes > 1440)) ||
       (bufferMinutes !== undefined && (!Number.isInteger(bufferMinutes) || bufferMinutes < 0 || bufferMinutes > 1440)))) {
       return res.status(400).json({ success: false, message: 'Invalid attendance window duration' });
     }
-    const now = new Date();
     const updated = await prisma.attendanceSession.update({
-      where: { id: sessionId },
+      where: { id: sessionId, ...(restarting ? { updatedAt: savedSession.updatedAt } : {}) },
       data: {
         totalStudents: session.totalStudents, presentCount: session.presentCount, absentCount: session.absentCount,
         windowIsOpen: opening,
@@ -212,12 +217,13 @@ router.patch('/sessions/:sessionId/:action', async (req, res) => {
           windowDurationMinutes: durationMinutes ?? session.windowDurationMinutes,
           windowBufferMinutes: bufferMinutes ?? session.windowBufferMinutes,
         } : { windowClosedAt: now, windowClosedById: req.admin.id, status: 'completed' }),
-        windowHistory: { create: { action: opening ? 'opened' : 'closed', timestamp: now, adminId: req.admin.id } },
+        windowHistory: { create: { action: restarting ? 'restarted' : opening ? 'opened' : 'closed', timestamp: now, adminId: req.admin.id } },
       },
       include: { windowHistory: { orderBy: { timestamp: 'asc' } } },
     });
     return res.json({ success: true, data: serializeSession(updated) });
   } catch (error) {
+    if (error.code === 'P2025') return res.status(409).json({ success: false, message: 'This session was updated. Refresh and try again.' });
     return sendError(res, error, 'Unable to update attendance window');
   }
 });
@@ -229,7 +235,7 @@ router.post('/sessions/:sessionId/students/:studentId/mark', async (req, res) =>
     return res.status(400).json({ success: false, message: 'Enter a valid attendance status' });
   }
   try {
-    const session = await prisma.attendanceSession.findUnique({ where: { id: sessionId } });
+    const session = await prisma.attendanceSession.findUnique({ where: { id: sessionId }, include: { windowHistory: restartHistory } });
     const student = await prisma.quizTaker.findUnique({
       where: { id: studentId }, include: { questionSets: { select: { questionSetId: true } } },
     });
