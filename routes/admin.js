@@ -492,9 +492,8 @@ router.get("/quiztakers", verifyAdmin, async (req, res) => {
             }
           }
         },
-        orderBy: {
-          createdAt: 'desc'
-        },
+        // Bulk imports can share a timestamp; keep page boundaries deterministic.
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
         skip,
         take: parseInt(limit),
       }),
