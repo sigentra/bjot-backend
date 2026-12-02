@@ -9,7 +9,7 @@ const router = express.Router();
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ENGLISH = /^(?:use of english|english(?: language)?)$/;
 const EXAM = 'JAMB';
-const DURATION_SECONDS = 2 * 60 * 60; // Current four-subject CBT rule.
+const DURATION_SECONDS = 2 * 60 * 60; // Retained paper metadata; student practice is untimed.
 const fail = (status, message, errors) => { throw Object.assign(new Error(message), { status, errors }); };
 const handle = (fn) => async (req, res) => {
   try { await fn(req, res); } catch (error) {
@@ -30,7 +30,7 @@ const result = (attempt) => {
   const marked = grade(questions, attempt.answers);
   return { id: attempt.id, year: attempt.year, papers: attempt.paperSnapshot,
     score: attempt.score, totalPoints: attempt.totalPoints,
-    percentage: marked.percentage, timeTaken: Math.min(attempt.durationSeconds, Math.max(0, Math.floor((attempt.submittedAt - attempt.startedAt) / 1000))),
+    percentage: marked.percentage, timeTaken: Math.max(0, Math.floor((attempt.submittedAt - attempt.startedAt) / 1000)),
     ...multiSubjectScores(attempt.paperSnapshot.map((paper) => {
       const { score, totalPoints, percentage } = grade(questions.filter((question) => question.paperId === paper.id), attempt.answers);
       return { subjectId: paper.subjectId, subjectTitle: paper.subjectTitle, score, totalPoints, percentage };
@@ -38,8 +38,9 @@ const result = (attempt) => {
     submittedAt: attempt.submittedAt, review: marked.review };
 };
 const attemptView = (attempt) => ({ id: attempt.id, year: attempt.year, papers: attempt.paperSnapshot,
-  startedAt: attempt.startedAt, expiresAt: new Date(attempt.startedAt.getTime() + attempt.durationSeconds * 1000),
-  durationSeconds: attempt.durationSeconds, totalQuestions: attempt.totalPoints,
+  mode: attempt.paperSnapshot.length === 1 ? 'single-subject' : 'multi-subject',
+  startedAt: attempt.startedAt, expiresAt: null,
+  durationSeconds: 0, totalQuestions: attempt.totalPoints,
   answers: attempt.answers, questionsBySet: Object.fromEntries(attempt.paperSnapshot.map((paper) =>
     [paper.subjectId, attempt.questionSnapshot.filter((question) => question.paperId === paper.id).map(publicQuestion)])) });
 const lockAttempt = async (db, id, owner) => {
@@ -47,7 +48,6 @@ const lockAttempt = async (db, id, owner) => {
   if (!rows.length) fail(404, 'Practice attempt not found');
   return db.pastAttempt.findUnique({ where: { id } });
 };
-const expired = (attempt) => Date.now() >= attempt.startedAt.getTime() + attempt.durationSeconds * 1000;
 const validAnswers = (value, questions) => value && typeof value === 'object' && !Array.isArray(value) &&
   Object.keys(value).length <= questions.length && Object.entries(value).every(([id, answer]) => {
     const question = questions.find((item) => item.id === id);
@@ -76,24 +76,28 @@ router.get('/availability', verifyQuizTaker, requirePro, handle(async (req, res)
 
 router.get('/attempts/active', verifyQuizTaker, requirePro, handle(async (req, res) => {
   const attempts = await prisma.pastAttempt.findMany({ where: { quizTakerId: req.quizTaker.id, submittedAt: null },
-    select: { id: true, year: true, startedAt: true, durationSeconds: true }, orderBy: { startedAt: 'desc' }, take: 10 });
+    select: { id: true, year: true, startedAt: true, paperSnapshot: true }, orderBy: { startedAt: 'desc' }, take: 10 });
   res.json({ success: true, attempts: attempts.map((item) => ({ ...item,
-    expiresAt: new Date(item.startedAt.getTime() + item.durationSeconds * 1000) })) });
+    mode: item.paperSnapshot.length === 1 ? 'single-subject' : 'multi-subject',
+    expiresAt: null })) });
 }));
 
 router.post('/attempts', verifyQuizTaker, requirePro, handle(async (req, res) => {
   const year = yearValue(req.body?.year);
   const ids = req.body?.subjectIds;
-  if (!year || !Array.isArray(ids) || ids.length !== 4 || new Set(ids).size !== 4 || !ids.every((id) => typeof id === 'string' && UUID.test(id)))
-    fail(400, 'Select a year and exactly four different subjects');
+  const mode = req.body?.mode ?? 'multi-subject';
+  if (!['single-subject', 'multi-subject'].includes(mode)) fail(400, 'Choose single-subject practice or a four-subject mock');
+  const count = mode === 'single-subject' ? 1 : 4;
+  if (!year || !Array.isArray(ids) || ids.length !== count || new Set(ids).size !== count || !ids.every((id) => typeof id === 'string' && UUID.test(id)))
+    fail(400, count === 1 ? 'Select a year and one subject' : 'Select a year and exactly four different subjects');
   const subjects = await prisma.questionSet.findMany({ where: { id: { in: ids }, isActive: true }, select: { id: true, title: true } });
-  if (subjects.length !== 4 || subjects.filter((item) => isEnglish(item.title)).length !== 1)
+  if (subjects.length !== count) fail(400, 'Select active subjects');
+  if (count === 4 && subjects.filter((item) => isEnglish(item.title)).length !== 1)
     fail(400, 'Select Use of English and exactly three other active subjects');
   const papers = await prisma.pastPaper.findMany({ where: { sourceExam: EXAM, year, subjectId: { in: ids }, isPublished: true },
     include: { questions: { orderBy: { orderNum: 'asc' } } } });
-  if (papers.length !== 4 || papers.some((paper) => !paper.questions.length || paper.questionCount > paper.questions.length))
+  if (papers.length !== count || papers.some((paper) => paper.questionCount < 1 || !paper.questions.length || paper.questionCount > paper.questions.length))
     fail(409, 'One or more selected subjects do not have a usable published paper for this year');
-  if (new Set(papers.map((paper) => paper.durationSeconds)).size !== 1) fail(409, 'These papers have different time limits');
   const ordered = ids.map((id) => papers.find((paper) => paper.subjectId === id));
   const snapshots = ordered.flatMap((paper) => {
     const count = paper.questionCount;
@@ -106,33 +110,29 @@ router.post('/attempts', verifyQuizTaker, requirePro, handle(async (req, res) =>
     paperSnapshot: ordered.map((paper) => ({ id: paper.id, sourceExam: paper.sourceExam, version: paper.version, year: paper.year,
       subjectId: paper.subjectId, subjectTitle: paper.subjectTitle, durationSeconds: paper.durationSeconds,
       questionCount: paper.questionCount })),
-    questionSnapshot: snapshots, totalPoints: snapshots.length, durationSeconds: ordered[0].durationSeconds } });
+    // Zero denotes untimed practice. Paper timing metadata is historical only.
+    questionSnapshot: snapshots, totalPoints: snapshots.length, durationSeconds: 0 } });
   res.status(201).json({ success: true, attempt: attemptView(attempt) });
 }));
 
 router.get('/attempts/:id', verifyQuizTaker, requirePro, handle(async (req, res) => {
   if (!UUID.test(req.params.id)) fail(400, 'Invalid attempt ID');
-  let attempt = await prisma.pastAttempt.findFirst({ where: { id: req.params.id, quizTakerId: req.quizTaker.id } });
+  const attempt = await prisma.pastAttempt.findFirst({ where: { id: req.params.id, quizTakerId: req.quizTaker.id } });
   if (!attempt) fail(404, 'Practice attempt not found');
-  if (!attempt.submittedAt && expired(attempt)) attempt = await prisma.$transaction(async (db) => {
-    const locked = await lockAttempt(db, attempt.id, req.quizTaker.id);
-    return locked.submittedAt ? locked : finish(db, locked, locked.answers);
-  });
+  // Previously timed, unsubmitted attempts also remain resumable.
   res.json(attempt.submittedAt ? { success: true, result: result(attempt) } : { success: true, attempt: attemptView(attempt) });
 }));
 
 router.patch('/attempts/:id/answers', verifyQuizTaker, requirePro, handle(async (req, res) => {
   if (!UUID.test(req.params.id)) fail(400, 'Invalid attempt ID');
-  const outcome = await prisma.$transaction(async (db) => {
+  const saved = await prisma.$transaction(async (db) => {
     const attempt = await lockAttempt(db, req.params.id, req.quizTaker.id);
     if (attempt.submittedAt) fail(409, 'Attempt already submitted');
-    if (expired(attempt)) return { expired: true, attempt: await finish(db, attempt, attempt.answers) };
     const answers = req.body?.answers;
     if (!validAnswers(answers, attempt.questionSnapshot)) fail(400, 'Answers contain unknown questions or invalid options');
-    return { expired: false, attempt: await db.pastAttempt.update({ where: { id: attempt.id }, data: { answers: { ...attempt.answers, ...answers } } }) };
+    return db.pastAttempt.update({ where: { id: attempt.id }, data: { answers: { ...attempt.answers, ...answers } } });
   });
-  if (outcome.expired) fail(409, 'Time expired; your saved answers were submitted');
-  res.json({ success: true, answers: outcome.attempt.answers });
+  res.json({ success: true, answers: saved.answers });
 }));
 
 router.post('/attempts/:id/submit', verifyQuizTaker, requirePro, handle(async (req, res) => {
@@ -141,9 +141,9 @@ router.post('/attempts/:id/submit', verifyQuizTaker, requirePro, handle(async (r
     const locked = await lockAttempt(db, req.params.id, req.quizTaker.id);
     if (locked.submittedAt) return locked;
     const incoming = req.body?.answers;
-    if (!expired(locked) && incoming !== undefined && !validAnswers(incoming, locked.questionSnapshot))
+    if (incoming !== undefined && !validAnswers(incoming, locked.questionSnapshot))
       fail(400, 'Answers contain unknown questions or invalid options');
-    return finish(db, locked, expired(locked) ? locked.answers : { ...locked.answers, ...(incoming || {}) });
+    return finish(db, locked, { ...locked.answers, ...(incoming || {}) });
   });
   res.json({ success: true, result: result(attempt) });
 }));

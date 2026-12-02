@@ -38,6 +38,7 @@ Server-owned prices match `quiztaker-bjot/src/lib/pricing.ts`; the browser submi
 - Existing premium accounts retain their existing class access. They do not gain Pro past-question access unless they have an explicit Pro entitlement. Existing paid students can be migrated deliberately with an audited plan ID, level and expiry; no historical plan is guessed.
 - Expired paid subscriptions behave as regular on each authenticated request. Login and dashboard report the effective access, regardless of stale client state or JWTs.
 - JAMB Practice is open to active Pro and Pro Max students. Every practice endpoint retains student authentication and `requirePro`; regular, Lite, expired, and legacy premium accounts without a Pro entitlement remain blocked. Only published papers with usable questions are available. The student dashboard, navigation, page, and authenticated API proxy all open the live practice flow.
+- Past-question practice offers a single published subject or a four-subject mock from one year. English is compulsory only for the four-subject mode. Both modes are untimed: new attempts store a zero duration, and unfinished older attempts can also be resumed beyond their former deadline. Answers are saved until the student submits; elapsed time in results is informational. Deploy the backend and student portal together for this behavior. No database migration is required.
 
 ## Admin student plans
 

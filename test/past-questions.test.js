@@ -166,17 +166,66 @@ test('saved answers survive resume, grade on the server, and duplicate submit is
   assert.equal(grade(attempt.questionSnapshot, attempt.answers).score, 1);
 });
 
-test('expired attempts submit only saved answers and reject late changes', async () => {
+test('past-question attempts remain resumable and accept answers after the old time limit', async () => {
   await start();
   const questionId = attempt.questionSnapshot[0].id;
   attempt.answers = { [questionId]: 'Right' };
   attempt.startedAt = new Date(Date.now() - 7201 * 1000);
+  attempt.durationSeconds = 7200; // Also covers attempts saved before untimed practice.
+  const resumed = await call('get', '/attempts/:id', {}, { id: attempt.id });
+  assert.equal(resumed.body.attempt.expiresAt, null);
+  assert.equal(attempt.submittedAt, null);
   const late = await call('patch', '/attempts/:id/answers', { answers: { [questionId]: 'Wrong' } }, { id: attempt.id });
-  assert.equal(late.statusCode, 409);
-  assert.equal(attempt.score, 1);
+  assert.equal(late.statusCode, 200);
+  assert.equal(attempt.submittedAt, null);
+  await call('post', '/attempts/:id/submit', { answers: { [questionId]: 'Right' } }, { id: attempt.id });
   const result = await call('get', '/attempts/:id/result', {}, { id: attempt.id });
   assert.equal(result.body.result.score, 1);
-  assert.equal(result.body.result.timeTaken, 7200);
+  assert(result.body.result.timeTaken >= 7201);
+});
+
+test('single-subject practice supports any published subject without compulsory English', async () => {
+  for (const subjectId of subjectIds) {
+    const started = await authenticatedCall('post', '/attempts', { mode: 'single-subject', year: 2024, subjectIds: [subjectId] });
+    assert.equal(started.statusCode, 201);
+    assert.equal(started.body.attempt.mode, 'single-subject');
+    assert.equal(started.body.attempt.expiresAt, null);
+    assert.equal(attempt.durationSeconds, 0);
+    assert.equal(attempt.paperSnapshot.length, 1);
+    assert.equal(attempt.questionSnapshot.length, 2);
+    assert(attempt.questionSnapshot.every((question) => question.subjectId === subjectId));
+    const id = attempt.id;
+    const questionId = attempt.questionSnapshot[0].id;
+    assert.equal('correctAnswer' in started.body.attempt.questionsBySet[subjectId][0], false);
+    attempt.startedAt = new Date(Date.now() - 3 * 86400_000);
+    assert.equal((await authenticatedCall('get', '/attempts/active')).body.attempts[0].expiresAt, null);
+    assert.equal((await authenticatedCall('patch', '/attempts/:id/answers', { answers: { [questionId]: 'Right' } }, { id })).statusCode, 200);
+    const resumed = await authenticatedCall('get', '/attempts/:id', {}, { id });
+    assert.equal(resumed.body.attempt.answers[questionId], 'Right');
+    const submitted = await authenticatedCall('post', '/attempts/:id/submit', {}, { id });
+    assert.equal(submitted.body.result.score, 1);
+    assert.equal(submitted.body.result.percentage, 50);
+    assert.equal(submitted.body.result.totalPoints, 2);
+    assert.equal(submitted.body.result.subjectScores.length, 1);
+    assert.equal(submitted.body.result.scoreOutOf400, undefined);
+    assert.equal((await authenticatedCall('get', '/attempts/:id/result', {}, { id })).statusCode, 200);
+    const count = writes;
+    await authenticatedCall('post', '/attempts/:id/submit', {}, { id });
+    assert.equal(writes, count);
+  }
+});
+
+test('practice modes reject malformed selections and unpublished single-year papers', async () => {
+  for (const body of [
+    { mode: 'other', year: 2024, subjectIds },
+    { mode: 'single-subject', year: 2024, subjectIds: [] },
+    { mode: 'single-subject', year: 2024, subjectIds },
+    { mode: 'single-subject', year: 2024, subjectIds: ['bad-id'] },
+    { mode: 'multi-subject', year: 2024, subjectIds: [subjectIds[1]] },
+    { mode: 'multi-subject', year: 2024, subjectIds: [subjectIds[1], subjectIds[1], subjectIds[2], subjectIds[3]] },
+  ]) assert.equal((await authenticatedCall('post', '/attempts', body)).statusCode, 400);
+  assert.equal((await authenticatedCall('post', '/attempts', { mode: 'single-subject', year: 2025, subjectIds: [subjectIds[1]] })).statusCode, 409);
+  assert.equal(attempt, null);
 });
 
 test('past-paper subject marks add to 400 with equal weight for different paper lengths', async () => {

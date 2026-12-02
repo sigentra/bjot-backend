@@ -270,6 +270,27 @@ test('premium students can check in and see eligible counts in classes and histo
   assertCounts(history.body.data.records[0].session, [3, 2, 0]);
 });
 
+test('Lite, Pro, Pro Max, and legacy premium students can mark attendance without Pro access', async () => {
+  const student = students.find((item) => item.id === 'premium-absent');
+  for (const level of ['lite', 'pro', 'pro-max', null]) {
+    student.subscriptionLevel = level;
+    student.subscriptionPlanId = level ? `admin-${level}` : null;
+    records = records.filter((record) => record.studentId !== student.id);
+    assert.equal(subscriptionFor(student).hasProAccess, ['pro', 'pro-max'].includes(level));
+    const schedule = await callStudent('get', '/schedule/weekly', student.id);
+    assert.equal(schedule.statusCode, 200, `${level}: schedule`);
+    assert.equal(schedule.body.data.length, 1);
+    const classes = await callStudent('get', '/classes/today', student.id);
+    assert.equal(classes.statusCode, 200, `${level}: classes`);
+    assert.equal(classes.body.data.classes[0].attendanceWindow.isOpen, true);
+    const marked = await callStudent('post', '/sessions/:sessionId/mark', student.id, { params: { sessionId: 'session' } });
+    assert.equal(marked.statusCode, 200, `${level}: check-in`);
+    assert.equal(marked.body.data.status, 'present');
+    const history = await callStudent('get', '/attendance/history', student.id);
+    assert.equal(history.body.data.records.length, 1, `${level}: history`);
+  }
+});
+
 test('departments with only regular students have empty attendance and zero totals', async () => {
   students.forEach((student) => { student.accountType = 'regular'; });
   const detail = await call(adminRouter, 'get', '/sessions/:sessionId/attendance', { params: { sessionId: 'session' } });
