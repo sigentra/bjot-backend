@@ -5,6 +5,7 @@ const prisma = require("../utils/database");
 const multer = require("multer");
 const XLSX = require("xlsx");
 const { listAdminSubmissions, publicSubmission, publicAttemptInclude } = require('../utils/admin-submissions');
+const { leaderboard, leaderboardAttempts } = require('../utils/admin-leaderboard');
 const { adminSubscriptionOptions, adminStudent, subscriptionUpdate } = require('../utils/admin-subscriptions');
 // const { sendAccessCodeEmail } = require("../utils/emailService");
 
@@ -1026,6 +1027,19 @@ router.post("/quiztakers/unassign", verifyAdmin, async (req, res) => {
     });
   }
 });
+
+// Compact standings and on-demand score histories share the same admin guard.
+for (const [path, handler] of [['/leaderboard', leaderboard], ['/leaderboard/attempts', leaderboardAttempts]]) {
+  router.get(path, verifyAdmin, async (req, res) => {
+    try {
+      res.set('Cache-Control', 'no-store').json(await handler(prisma, req.query));
+    } catch (error) {
+      console.error('Get leaderboard error:', error);
+      res.status(error.statusCode || 500).json({ success: false,
+        message: error.statusCode === 400 ? error.message : 'Unable to load leaderboard' });
+    }
+  });
+}
 
 // @route   GET /api/admin/submissions
 // @desc    Get all quiz submissions (with filter for account type)

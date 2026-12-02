@@ -185,8 +185,8 @@ test('public submission details are available through the authenticated admin de
   assert.equal((await call(adminRouter, 'get', '/submission/:id', { params: { id: uuid(999) } })).statusCode, 404);
 });
 
-test('admin submission list and detail routes retain the admin authorization guard', () => {
-  for (const path of ['/submissions', '/submission/:id']) {
+test('admin submission and leaderboard routes retain the admin authorization guard', () => {
+  for (const path of ['/submissions', '/submission/:id', '/leaderboard', '/leaderboard/attempts']) {
     const route = adminRouter.stack.find((row) => row.route?.path === path).route;
     assert.equal(route.stack[0].handle, verifyAdmin);
   }
