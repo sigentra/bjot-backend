@@ -53,6 +53,7 @@ router.get('/question-sets', async (req, res) => {
     res.json({ success: true, questionSets: ids.filter((id) => byId.has(id)).map((id) => ({ _id: id, title: byId.get(id).title, ...setStats.get(id) })),
       availableCombinations: available.filter((quiz) => !quiz.studentSelectsSubjects).map((quiz) => quiz.questionSets.map((set) => set.questionSetId)),
       mocks: available.map((quiz) => ({ id: quiz.id, title: quiz.title,
+        instructions: quiz.instructions || '', displayCalculator: quiz.displayCalculator === true,
         multipleAttempts: quiz.multipleAttempts === true, looseFocus: quiz.looseFocus === true,
         studentSelectsSubjects: quiz.studentSelectsSubjects === true,
         compulsoryQuestionSetId: quiz.studentSelectsSubjects ? quiz.questionSets.find((set) => isEnglishSubject(set.title))?.questionSetId : undefined,

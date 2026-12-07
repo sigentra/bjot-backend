@@ -93,9 +93,12 @@ test('listing and session responses preserve admin settings and session calculat
     quiz.multipleAttempts = enabled;
     quiz.looseFocus = enabled;
     quiz.displayCalculator = enabled;
+    quiz.instructions = 'Read every passage before answering.';
     const listed = await call(router, 'get', '/question-sets');
     assert.equal(listed.body.mocks[0].multipleAttempts, enabled);
     assert.equal(listed.body.mocks[0].looseFocus, enabled);
+    assert.equal(listed.body.mocks[0].displayCalculator, enabled);
+    assert.equal(listed.body.mocks[0].instructions, quiz.instructions);
     const started = await start();
     assert.equal(started.body.session.multipleAttempts, enabled);
     assert.equal(started.body.session.looseFocus, enabled);

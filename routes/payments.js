@@ -6,7 +6,7 @@ const { paymentPlans } = require('../utils/payment-plans');
 const { subscriptionFor } = require('../utils/subscriptions');
 const { bachs, validSignature, assertConfiguration } = require('../utils/bachs');
 const { fulfillPayment } = require('../utils/payment-fulfillment');
-const { ensurePaymentOnboarding } = require('../utils/payment-onboarding');
+const { ensurePaymentOnboarding, supportNumber } = require('../utils/payment-onboarding');
 const router = express.Router();
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
 const handle = (fn) => async (req, res) => {
@@ -58,7 +58,9 @@ router.post('/webhook', handle(async (req, res) => {
 router.use(verifyQuizTaker);
 router.use((_req, res, next) => { res.set('Cache-Control', 'no-store'); next(); });
 router.get('/plans', handle(async (req, res) => {
-  res.json({ success: true, plans: paymentPlans(), subscription: subscriptionFor(req.quizTaker) });
+  const contact = await prisma.landingPageContact.findUnique({ where: { id: 'default' } }).catch(() => null);
+  const number = supportNumber(process.env.SUPPORT_WHATSAPP_NUMBER || contact?.whatsapp || contact?.phone || '2349164896938');
+  res.json({ success: true, plans: paymentPlans(), subscription: subscriptionFor(req.quizTaker), supportWhatsappUrl: `https://wa.me/${number}` });
 }));
 router.get('/subscription', handle(async (req, res) => {
   res.json({ success: true, subscription: subscriptionFor(req.quizTaker) });
@@ -69,7 +71,7 @@ router.post('/initialize', handle(async (req, res) => {
   assertConfiguration();
   if (!process.env.BACHS_WEBHOOK_SECRET) fail(503, 'Payments are not configured yet. Please contact BJOT support.');
   const origin = frontendOrigin();
-  const payment = await prisma.$transaction(async (tx) => {
+  const createOrReusePayment = () => prisma.$transaction(async (tx) => {
     await tx.$queryRaw`SELECT id FROM quiz_takers WHERE id = ${req.quizTaker.id}::uuid FOR UPDATE`;
     const student = await tx.quizTaker.findUnique({ where: { id: req.quizTaker.id } });
     const subscription = subscriptionFor(student);
@@ -84,7 +86,22 @@ router.post('/initialize', handle(async (req, res) => {
       fixedExpiresAt: plan.expiresAt ? new Date(plan.expiresAt) : null,
       amount: plan.amount, currency: plan.currency, email: student.email } });
   });
-  if (payment.authorizationUrl) return res.json({ success: true, authorizationUrl: payment.authorizationUrl, reference: payment.reference });
+  let payment = await createOrReusePayment();
+  if (payment.authorizationUrl && payment.checkoutId) {
+    const current = await bachs(`/v1/checkout-sessions/${encodeURIComponent(payment.checkoutId)}`);
+    if (current.checkout_id !== payment.checkoutId) fail(502, 'Unable to check your previous checkout. Please contact BJOT support.');
+    if (current.status === 'completed') {
+      // The callback performs the full payment verification before granting access.
+      return res.json({ success: true, verificationRequired: true, reference: payment.reference });
+    }
+    if (['expired', 'cancelled'].includes(current.status) || (current.status === 'open' && Date.parse(current.expires_at) <= Date.now())) {
+      await prisma.payment.updateMany({ where: { id: payment.id, fulfilledAt: null, status: 'pending' }, data: { status: 'failed' } });
+      payment = await createOrReusePayment();
+    } else if (current.status !== 'open') {
+      fail(502, 'Unable to check your previous checkout. Please retry or contact BJOT support.');
+    }
+    if (payment.authorizationUrl) return res.json({ success: true, authorizationUrl: payment.authorizationUrl, reference: payment.reference });
+  }
   const session = await bachs('/v1/checkout-sessions', {
     pricing: { currency: payment.currency, amount: (payment.amount / 100).toFixed(2) },
     customer: { email: payment.email }, reference: payment.reference,

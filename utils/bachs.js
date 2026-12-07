@@ -21,6 +21,9 @@ async function bachs(path, body, idempotencyKey) {
   if (typeof path !== 'string' || !/^\/v1\/[a-z0-9/_-]+(?:%[0-9A-Fa-f]{2}[a-z0-9/_-]*)*$/i.test(path)) {
     throw new Error('Invalid Bachs resource path');
   }
+  let providerStatus;
+  let providerCode;
+  let requestId;
   try {
     const response = await fetch(`${baseUrl}${path}`, {
       method: body === undefined ? 'GET' : 'POST',
@@ -30,17 +33,27 @@ async function bachs(path, body, idempotencyKey) {
         ...(idempotencyKey && { 'Idempotency-Key': idempotencyKey }),
       },
       ...(body !== undefined && { body: JSON.stringify(body) }),
-      signal: AbortSignal.timeout(8000),
+      signal: AbortSignal.timeout(15000),
       redirect: 'error',
     });
+    providerStatus = response.status;
+    const safeCode = (value) => typeof value === 'string' && /^[A-Za-z0-9_-]{1,100}$/.test(value) ? value : undefined;
+    requestId = safeCode(response.headers?.get('x-request-id'));
     const result = await response.json();
+    providerCode = safeCode(result?.error_code);
     if (!response.ok || !result || typeof result !== 'object' || Array.isArray(result) || result.error) {
       throw new Error('Provider rejected request');
     }
     return result;
-  } catch {
-    // Do not forward provider messages, keys, or customer information to browsers/logs.
-    throw Object.assign(new Error('Unable to complete the request with Bachs. Please retry shortly.'), { status: 502 });
+  } catch (error) {
+    // Allowlisted diagnostics help support identify configuration/provider failures
+    // without logging response bodies, keys, request payloads, or customer data.
+    const timedOut = error.name === 'TimeoutError' || error.name === 'AbortError';
+    console.error('Bachs request failed:', { status: providerStatus, code: providerCode, requestId,
+      reason: timedOut ? 'timeout' : providerStatus ? 'provider_response' : 'connection' });
+    throw Object.assign(new Error(timedOut
+      ? 'The payment service took too long to respond. Please retry; your checkout will be reused.'
+      : 'Unable to open secure payment. Please retry or contact BJOT support for help.'), { status: 502 });
   }
 }
 

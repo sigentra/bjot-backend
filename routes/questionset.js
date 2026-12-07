@@ -430,9 +430,17 @@ router.put('/:id/questions/:questionId', verifyAdmin, async (req, res) => {
 });
 
 router.delete('/:id/questions/:questionId', verifyAdmin, async (req, res) => {
+  if (!UUID.test(req.params.id) || !UUID.test(req.params.questionId)) return res.status(400).json({ success: false, message: 'Invalid subject or question ID' });
   try {
-    const question = await prisma.question.findFirst({ where: { id: req.params.questionId, questionSetId: req.params.id } }); if (!question) return res.status(404).json({ success: false, message: 'Question not found' });
-    await prisma.$transaction(async (tx) => { await tx.question.delete({ where: { id: question.id } }); await refreshTotals(tx, req.params.id); });
+    const deleted = await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM question_sets WHERE id = ${req.params.id}::uuid FOR UPDATE`;
+      const question = await tx.question.findFirst({ where: { id: req.params.questionId, questionSetId: req.params.id } });
+      if (!question) return false;
+      await tx.question.delete({ where: { id: question.id } });
+      await refreshTotals(tx, req.params.id);
+      return true;
+    });
+    if (!deleted) return res.status(404).json({ success: false, message: 'Question not found' });
     res.json({ success: true, message: 'Question deleted successfully', questionSet: await getSet(req.params.id) });
   } catch (error) { res.status(500).json({ success: false, message: 'Server error', error: error.message }); }
 });

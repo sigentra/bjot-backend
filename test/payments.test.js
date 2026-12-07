@@ -200,8 +200,10 @@ test('invalid plans and active-plan downgrades do not reach the gateway', async 
 
 test('checkout retries reuse the persisted payment and hosted checkout', async () => {
   const first = await call('post', '/initialize', { planId: 'science-foundation-pro' });
+  providerSession = session({ checkout_id: 'chk_created', status: 'open', payment_status: 'pending' });
   const second = await call('post', '/initialize', { planId: 'science-foundation-pro' });
-  assert.deepEqual(first.body, second.body); assert.equal(payments.length, 1); assert.equal(providerCalls.length, 1);
+  assert.deepEqual(first.body, second.body); assert.equal(payments.length, 1); assert.equal(providerCalls.length, 2);
+  assert.equal(providerCalls.filter((call) => call.body).length, 1);
 });
 
 test('verification rejects another student payment before querying Bachs', async () => {
@@ -358,4 +360,32 @@ test('Pro Max cannot fulfill after its cutoff or overwrite longer access changed
   await assert.rejects(fulfillPayment(database, maxPayment, session(), now), { status: 409 });
   assert.equal(studentWrites, 0); assert.equal(paymentWrites, 0);
   assert.equal(student.subscriptionLevel, 'pro');
+});
+
+
+test('initialization replaces cancelled and expired saved links without requiring a callback visit', async () => {
+  for (const status of ['cancelled', 'expired', 'open']) {
+    payments = [payment({ createdAt: new Date(), authorizationUrl: 'https://checkout.bachs.io/c/old' })];
+    providerSession = session({ status, expires_at: new Date(Date.now() - 1000).toISOString(), payment_status: 'pending' });
+    const response = await call('post', '/initialize', { planId: 'science-foundation-pro' });
+    assert.equal(response.statusCode, 200);
+    assert.equal(payments[0].status, 'failed');
+    assert.equal(payments.length, 2);
+    assert.notEqual(response.body.reference, reference);
+    assert.equal(response.body.authorizationUrl, 'https://checkout.bachs.io/c/test');
+  }
+});
+
+test('completed checkout goes to verification without creating another payment or trusting the redirect', async () => {
+  payments = [payment({ createdAt: new Date(), authorizationUrl: 'https://checkout.bachs.io/c/paid' })];
+  const response = await call('post', '/initialize', { planId: 'science-foundation-pro' });
+  assert.deepEqual(response.body, { success: true, verificationRequired: true, reference });
+  assert.equal(payments.length, 1);
+  assert.equal(providerCalls.filter((call) => call.body).length, 0);
+  assert.equal(studentWrites, 0);
+});
+
+test('pricing supplies the configured payment help contact', async () => {
+  const response = await call('get', '/plans');
+  assert.equal(response.body.supportWhatsappUrl, 'https://wa.me/2349164896938');
 });

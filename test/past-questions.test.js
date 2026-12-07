@@ -166,22 +166,49 @@ test('saved answers survive resume, grade on the server, and duplicate submit is
   assert.equal(grade(attempt.questionSnapshot, attempt.answers).score, 1);
 });
 
-test('past-question attempts remain resumable and accept answers after the old time limit', async () => {
+test('expired attempts grade saved answers and reject late answers on resume, save and submit', async () => {
+  for (const [method, route] of [['get', '/attempts/:id'], ['patch', '/attempts/:id/answers'], ['post', '/attempts/:id/submit']]) {
+    await start();
+    const questionId = attempt.questionSnapshot[0].id;
+    attempt.answers = { [questionId]: 'Right' };
+    attempt.startedAt = new Date(Date.now() - 7201 * 1000);
+    const response = await call(method, route, { answers: { [questionId]: 'Wrong' } }, { id: attempt.id });
+    assert.equal(response.body.result.score, 1);
+    assert.equal(response.body.result.timeTaken, 7200);
+    assert.equal(attempt.answers[questionId], 'Right');
+    const count = writes;
+    await call('post', '/attempts/:id/submit', {}, { id: attempt.id });
+    assert.equal(writes, count);
+  }
+});
+
+test('timer validates both mode limits and preserves the configured deadline on resume', async () => {
+  for (const mode of ['single-subject', 'multi-subject']) {
+    const max = mode === 'single-subject' ? 1800 : 7200;
+    const ids = mode === 'single-subject' ? [subjectIds[1]] : subjectIds;
+    for (const durationSeconds of [0, -60, 30, 61, 1.5, '600', max + 60]) {
+      assert.equal((await call('post', '/attempts', { mode, year: 2024, subjectIds: ids, durationSeconds })).statusCode, 400);
+    }
+    for (const durationSeconds of [60, 600, max]) {
+      const started = await call('post', '/attempts', { mode, year: 2024, subjectIds: ids, durationSeconds });
+      assert.equal(started.statusCode, 201);
+      assert.equal(attempt.durationSeconds, durationSeconds);
+      const resumed = await call('get', '/attempts/:id', {}, { id: attempt.id });
+      assert.deepEqual(resumed.body.attempt.expiresAt, started.body.attempt.expiresAt);
+      assert.equal(resumed.body.attempt.expiresAt - attempt.startedAt, durationSeconds * 1000);
+    }
+  }
+});
+
+test('legacy attempts started without a timer remain resumable', async () => {
   await start();
-  const questionId = attempt.questionSnapshot[0].id;
-  attempt.answers = { [questionId]: 'Right' };
-  attempt.startedAt = new Date(Date.now() - 7201 * 1000);
-  attempt.durationSeconds = 7200; // Also covers attempts saved before untimed practice.
+  attempt.durationSeconds = 0;
+  attempt.startedAt = new Date(0);
   const resumed = await call('get', '/attempts/:id', {}, { id: attempt.id });
   assert.equal(resumed.body.attempt.expiresAt, null);
+  const questionId = attempt.questionSnapshot[0].id;
+  assert.equal((await call('patch', '/attempts/:id/answers', { answers: { [questionId]: 'Right' } }, { id: attempt.id })).statusCode, 200);
   assert.equal(attempt.submittedAt, null);
-  const late = await call('patch', '/attempts/:id/answers', { answers: { [questionId]: 'Wrong' } }, { id: attempt.id });
-  assert.equal(late.statusCode, 200);
-  assert.equal(attempt.submittedAt, null);
-  await call('post', '/attempts/:id/submit', { answers: { [questionId]: 'Right' } }, { id: attempt.id });
-  const result = await call('get', '/attempts/:id/result', {}, { id: attempt.id });
-  assert.equal(result.body.result.score, 1);
-  assert(result.body.result.timeTaken >= 7201);
 });
 
 test('single-subject practice supports any published subject without compulsory English', async () => {
@@ -189,16 +216,15 @@ test('single-subject practice supports any published subject without compulsory 
     const started = await authenticatedCall('post', '/attempts', { mode: 'single-subject', year: 2024, subjectIds: [subjectId] });
     assert.equal(started.statusCode, 201);
     assert.equal(started.body.attempt.mode, 'single-subject');
-    assert.equal(started.body.attempt.expiresAt, null);
-    assert.equal(attempt.durationSeconds, 0);
+    assert.equal(started.body.attempt.expiresAt - attempt.startedAt, 1800_000);
+    assert.equal(attempt.durationSeconds, 1800);
     assert.equal(attempt.paperSnapshot.length, 1);
     assert.equal(attempt.questionSnapshot.length, 2);
     assert(attempt.questionSnapshot.every((question) => question.subjectId === subjectId));
     const id = attempt.id;
     const questionId = attempt.questionSnapshot[0].id;
     assert.equal('correctAnswer' in started.body.attempt.questionsBySet[subjectId][0], false);
-    attempt.startedAt = new Date(Date.now() - 3 * 86400_000);
-    assert.equal((await authenticatedCall('get', '/attempts/active')).body.attempts[0].expiresAt, null);
+    assert.deepEqual((await authenticatedCall('get', '/attempts/active')).body.attempts[0].expiresAt, started.body.attempt.expiresAt);
     assert.equal((await authenticatedCall('patch', '/attempts/:id/answers', { answers: { [questionId]: 'Right' } }, { id })).statusCode, 200);
     const resumed = await authenticatedCall('get', '/attempts/:id', {}, { id });
     assert.equal(resumed.body.attempt.answers[questionId], 'Right');
