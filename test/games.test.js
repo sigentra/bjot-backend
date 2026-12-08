@@ -1,6 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { weeklyWindow, scoreAnswer, buildLeaderboard } = require('../utils/games');
+const { orderedQuestions } = require('../utils/question-order');
 const monday = new Date('2026-09-27T23:00:00.000Z');
 
 test('weekly reset occurs Monday at midnight in Lagos, with an exclusive end', () => {
@@ -47,6 +48,8 @@ const pool = [0, 1].map(index => ({ id: index ? '55555555-5555-4555-8555-5555555
 function reset(gameType = 'time-attack') {
   session = { id: sessionId, userId, questionSetId: subjectId, gameType, currentScore: gameType === 'scholars-wager' ? 100 : 0,
     goalScore: 1000, status: 'active', startedAt: new Date(), questionsAnswered: 0, correctAnswers: 0, completedAt: null };
+  session.timerStartedAt = session.startedAt;
+  session.questionOrder = pool.map(question => question.id);
   used = []; histories = []; nextCalls = 0;
 }
 const db = {
@@ -57,7 +60,13 @@ const db = {
     findFirst: async () => ({ ...session }),
     update: async ({ data }) => { for (const [key, value] of Object.entries(data)) session[key] = value?.increment !== undefined ? session[key] + value.increment : value; return { ...session }; },
   },
-  question: { findFirst: async ({ where }) => { nextCalls++; assert.equal(where.questionSetId, subjectId); assert.equal(where.isArchived, false); return pool.find(q => !used.includes(q.id)) || null; } },
+  question: { findMany: async ({ where, select }) => {
+    nextCalls++;
+    assert.equal(where.questionSetId, subjectId);
+    assert.equal(where.isArchived, false);
+    const available = pool.filter(q => where.id ? where.id.in.includes(q.id) : !used.includes(q.id));
+    return select ? available.map(q => ({ id: q.id })) : available;
+  } },
   questionSet: { findFirst: async () => ({ id: subjectId, title: 'Maths' }) },
   gameUsedQuestion: { create: async ({ data }) => { used.push(data.questionId); } },
   gameHistory: { create: async ({ data }) => { histories.push(data); } },
@@ -68,10 +77,10 @@ db.$transaction = callback => { const pending = queue.then(() => callback(db)); 
 const databasePath = require.resolve('../utils/database');
 require.cache[databasePath] = { id: databasePath, filename: databasePath, loaded: true, exports: db };
 const router = require('../routes/games');
-async function call(method, path, body, id = userId) {
+async function call(method, path, body, id = userId, query = {}) {
   const route = router.stack.find(layer => layer.route?.path === path && layer.route.methods[method]);
   const res = { statusCode: 200, status(value) { this.statusCode = value; return this; }, json(value) { this.body = value; return this; } };
-  await route.route.stack.at(-1).handle({ params: { id: sessionId }, body, quizTaker: { id, accountType: 'premium' }, query: {} }, res);
+  await route.route.stack.at(-1).handle({ params: { id: sessionId }, body, quizTaker: { id, accountType: 'premium' }, query }, res);
   return res;
 }
 
@@ -84,6 +93,8 @@ test('session reads hide correct answers and lock using authenticated ownership'
   const response = await call('get', '/sessions/:id');
   assert.equal(response.body.session.question._id, questionId);
   assert.equal('correctAnswer' in response.body.session.question, false);
+  assert.equal(response.body.session.upcomingQuestions[0]._id, pool[1].id);
+  assert.equal('correctAnswer' in response.body.session.upcomingQuestions[0], false);
   assert.deepEqual(lockArgs, [sessionId, userId]);
   const other = await call('get', '/sessions/:id', undefined, subjectId);
   assert.equal(other.statusCode, 404);
@@ -105,13 +116,55 @@ test('answers are graded on the server, reject duplicates, and complete when que
 });
 
 test('late answers finalize at the deadline without awarding points', async () => {
-  reset(); session.startedAt = new Date(Date.now() - 121000);
+  reset(); session.timerStartedAt = new Date(Date.now() - 31000);
   const response = await call('post', '/sessions/:id/answer', { questionId, answer: '4' });
   assert.equal(response.body.session.status, 'completed');
   assert.equal(session.currentScore, 0);
-  assert.equal(session.completedAt.getTime(), session.startedAt.getTime() + 120000);
+  assert.equal(session.completedAt.getTime(), session.timerStartedAt.getTime() + 30000);
   assert.equal(nextCalls, 0);
   assert.equal(histories.length, 0);
+});
+
+test('question order is shuffled per round, persisted across refreshes, and never exposes answer keys', async () => {
+  reset(); session.questionOrder = [];
+  const expected = orderedQuestions(pool, session.id).map(q => q.id);
+  const response = await call('get', '/sessions/:id');
+  assert.deepEqual(session.questionOrder, expected);
+  assert.equal(response.body.session.question._id, expected[0]);
+  const again = await call('get', '/sessions/:id');
+  assert.deepEqual(again.body.session, response.body.session);
+  const many = Array.from({ length: 30 }, (_, i) => ({ id: String(i) }));
+  assert.notDeepEqual(orderedQuestions(many, sessionId), orderedQuestions(many, userId));
+  assert.equal(JSON.stringify(response.body).includes('correctAnswer"'), false);
+});
+
+test('initial loading costs no time and ready starts a single 30-second clock across retries', async () => {
+  reset(); session.timerStartedAt = null; session.startedAt = new Date(Date.now() - 600000);
+  const loaded = await call('get', '/sessions/:id', undefined, userId, { prepare: 'true' });
+  assert.equal(loaded.body.session.expiresAt, null);
+  assert.equal(loaded.body.session.status, 'active');
+  assert.equal((await call('post', '/sessions/:id/answer', { questionId, answer: '4' })).statusCode, 409);
+  const ready = await call('post', '/sessions/:id/ready', {});
+  const started = session.timerStartedAt.getTime();
+  assert.equal(new Date(ready.body.session.expiresAt).getTime() - started, 30000);
+  assert.equal((await call('post', '/sessions/:id/ready', {})).body.session.expiresAt.getTime(), started + 30000);
+  assert.equal(session.timerStartedAt.getTime(), started);
+  const answer = await call('post', '/sessions/:id/answer', { questionId, answer: '4' });
+  assert.equal(answer.body.session.currentScore, 10);
+});
+
+test('older portals without a ready acknowledgement can still load and answer during rollout', async () => {
+  reset(); session.timerStartedAt = null;
+  const loaded = await call('get', '/sessions/:id');
+  assert.equal(new Date(loaded.body.session.expiresAt).getTime() - session.timerStartedAt.getTime(), 30000);
+  assert.equal((await call('post', '/sessions/:id/answer', { questionId, answer: '4' })).statusCode, 200);
+});
+
+test('answer response reuses the loaded batch instead of fetching the next question again', async () => {
+  reset();
+  const answer = await call('post', '/sessions/:id/answer', { questionId, answer: '4' });
+  assert.equal(nextCalls, 1);
+  assert.equal(answer.body.session.question._id, pool[1].id);
 });
 
 test('sudden death stops on an incorrect answer and wager rejects invalid bets without writes', async () => {

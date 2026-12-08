@@ -1,6 +1,17 @@
 const jwt = require('jsonwebtoken');
 const prisma = require('../utils/database');
 const { subscriptionFor } = require('../utils/subscriptions');
+const { isDatabaseUnavailable } = require('../utils/service-errors');
+
+function authenticationError(res, error) {
+  if (['JsonWebTokenError', 'TokenExpiredError', 'NotBeforeError'].includes(error.name)) {
+    return res.status(401).json({ success: false, message: 'Invalid token' });
+  }
+  console.error('Authentication service error:', error);
+  return res.status(isDatabaseUnavailable(error) ? 503 : 500).json({
+    success: false, message: 'Unable to verify your session. Please try again.',
+  });
+}
 
 // Verify Admin
 exports.verifyAdmin = async (req, res, next) => {
@@ -38,11 +49,7 @@ exports.verifyAdmin = async (req, res, next) => {
     req.admin = admin;
     next();
   } catch (error) {
-    res.status(401).json({
-      success: false,
-      message: 'Invalid token',
-      error: error.message,
-    });
+    return authenticationError(res, error);
   }
 };
 
@@ -97,10 +104,6 @@ exports.verifyQuizTaker = async (req, res, next) => {
     req.quizTaker = { ...quizTaker, accountType: subscriptionFor(quizTaker).accountType };
     next();
   } catch (error) {
-    res.status(401).json({
-      success: false,
-      message: 'Invalid token',
-      error: error.message,
-    });
+    return authenticationError(res, error);
   }
 };

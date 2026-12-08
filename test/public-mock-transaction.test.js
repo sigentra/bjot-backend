@@ -35,6 +35,17 @@ test('different students can use the same quiz concurrently and advisory keys ar
   }
 });
 
+test('500 independent mock candidates can hold the shared paper lock together', async () => {
+  const { db } = database();
+  const entered = deferred(), release = deferred();
+  let active = 0;
+  const candidates = Array.from({ length: 500 }, (_, i) => publicMockTransaction(db, {
+    ...identity, email: `candidate-${i}@example.com`, deviceHash: `device-${i}`,
+  }, async () => { if (++active === 500) entered.resolve(); await release.promise; }));
+  try { await within(entered.promise); assert.equal(active, 500); }
+  finally { release.resolve(); await Promise.all(candidates); }
+});
+
 for (const [label, otherIdentity] of [
   ['same email on another device', { ...identity, deviceHash: 'another-device' }],
   ['same device with another email', { ...identity, email: 'another@example.com' }],

@@ -1,4 +1,5 @@
 const { createHash } = require('node:crypto');
+const { isDatabaseUnavailable } = require('./service-errors');
 
 const transactionOptions = Object.freeze({ maxWait: 10_000, timeout: 20_000 });
 
@@ -24,7 +25,7 @@ function publicMockTransaction(db, { quizId, email, deviceHash }, run) {
 }
 
 function isPublicMockBusyError(error) {
-  return ['P2028', 'P2024', 'P2034'].includes(error.code);
+  return isDatabaseUnavailable(error);
 }
 
 module.exports = { publicMockTransaction, isPublicMockBusyError };

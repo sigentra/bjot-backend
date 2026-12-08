@@ -1,5 +1,5 @@
 const GAME_IDS = ['time-attack', 'sudden-death', 'scholars-wager'];
-const TIME_ATTACK_SECONDS = 120;
+const TIME_ATTACK_SECONDS = 30;
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
 const LAGOS_OFFSET_MS = 60 * 60 * 1000;
 

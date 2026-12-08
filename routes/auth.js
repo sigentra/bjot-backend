@@ -4,6 +4,7 @@ const router = express.Router();
 const jwt = require('jsonwebtoken');
 const prisma = require('../utils/database');
 const bcrypt = require('bcryptjs'); // You'll need this for password hashing
+const { sendAccessCodeEmail } = require('../utils/emailService');
 
 const generateAccessCode = () => {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -207,6 +208,48 @@ router.post('/quiztaker/login', async (req, res) => {
       message: 'Server error', 
       error: error.message 
     });
+  }
+});
+
+// Resend the existing code without authenticating the requester or exposing
+// whether an email is registered. The database claim works across server instances.
+router.post('/quiztaker/resend-access-code', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  if (email.length > 255 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return res.status(400).json({ success: false, message: 'Enter your registration email address.' });
+  }
+  const message = 'If an active BJOT account matches that email, its access code has been sent. Check your inbox and spam folder. Please allow a minute before requesting another email.';
+  let student, claimedAt;
+  try {
+    student = await prisma.quizTaker.findFirst({
+      where: { email: { equals: email, mode: 'insensitive' }, isActive: true, accessCode: { not: null } },
+      // Legacy data may have a regular and a premium account for one address.
+      // Prefer the premium login and keep the choice stable across requests.
+      orderBy: [{ accountType: 'asc' }, { createdAt: 'asc' }, { id: 'asc' }],
+      select: { id: true, name: true, email: true, accessCode: true, accessCodeResentAt: true },
+    });
+    if (!student?.accessCode) return res.json({ success: true, message });
+    const now = new Date();
+    const claim = await prisma.quizTaker.updateMany({
+      where: { id: student.id, isActive: true, accessCode: student.accessCode,
+        OR: [{ accessCodeResentAt: null }, { accessCodeResentAt: { lte: new Date(now.getTime() - 60000) } }] },
+      data: { accessCodeResentAt: now },
+    });
+    if (!claim.count) return res.json({ success: true, message });
+    claimedAt = now;
+    await sendAccessCodeEmail(student.email, student.name, student.accessCode, { resend: true });
+    return res.json({ success: true, message });
+  } catch (error) {
+    // Failed delivery can be retried; never clear a newer request's claim.
+    if (claimedAt) {
+      try {
+        await prisma.quizTaker.updateMany({ where: { id: student.id, accessCodeResentAt: claimedAt },
+          data: { accessCodeResentAt: student.accessCodeResentAt || null } });
+      } catch (releaseError) { console.error('Access code resend claim release failed:', releaseError.code); }
+    }
+    console.error('Access code resend failed:', error.code || error.name);
+    return res.status(503).json({ success: false, message: 'Unable to send your access code right now. Please try again shortly.' });
   }
 });
 

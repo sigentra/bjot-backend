@@ -73,6 +73,9 @@ const db = {
     findUnique: async ({ where }) => records.find((record) => matches(record, where.unique_session_student)) || null,
     count: async ({ where }) => records.filter((record) => matches(record, where)).length,
     create: async ({ data }) => {
+      if (records.some((record) => record.sessionId === data.sessionId && record.studentId === data.studentId)) {
+        throw Object.assign(new Error('Duplicate attendance'), { code: 'P2002' });
+      }
       writes++;
       const record = { id: `record-${records.length}`, ...data };
       records.push(record);
@@ -261,13 +264,54 @@ test('premium students can check in and see eligible counts in classes and histo
   const marked = await callStudent('post', '/sessions/:sessionId/mark', 'premium-absent', { params: { sessionId: 'session' } });
   assert.equal(marked.statusCode, 200);
   assert.equal(marked.body.data.status, 'present');
-  assertCounts(sessions[0], [3, 2, 0]);
+  assert.equal(writes, 1, 'student check-in writes only the individual attendance record');
   const classes = await callStudent('get', '/classes/today', 'premium-absent');
   assertCounts(classes.body.data.classes[0], [3, 2, 0]);
   assert.equal(classes.body.data.classes[0].attendanceMarked, true);
   const history = await callStudent('get', '/attendance/history', 'premium-absent');
   assert.equal(history.body.data.records.length, 1);
   assertCounts(history.body.data.records[0].session, [3, 2, 0]);
+});
+
+test('350 simultaneous check-ins never scan the roster or update the shared class row', async () => {
+  students = Array.from({ length: 350 }, (_, i) => ({
+    ...students[1], id: `student-${i}`, email: `student-${i}@example.com`,
+  }));
+  records = [];
+  const originalFindMany = db.quizTaker.findMany;
+  const originalUpdate = db.attendanceSession.update;
+  db.quizTaker.findMany = async () => { throw new Error('A check-in must not load the class roster'); };
+  db.attendanceSession.update = async () => { throw new Error('A check-in must not update the shared session'); };
+  try {
+    const responses = await Promise.all(students.map((student) => call(studentRouter, 'post', '/sessions/:sessionId/mark', {
+      quizTaker: student, params: { sessionId: 'session' },
+    })));
+    assert(responses.every((response) => response.statusCode === 200));
+    assert.equal(records.length, 350);
+    assert.equal(writes, 350);
+    const duplicate = await call(studentRouter, 'post', '/sessions/:sessionId/mark', {
+      quizTaker: students[0], params: { sessionId: 'session' },
+    });
+    assert.equal(duplicate.statusCode, 409);
+    assert.equal(records.length, 350);
+  } finally {
+    db.quizTaker.findMany = originalFindMany;
+    db.attendanceSession.update = originalUpdate;
+  }
+  const classes = await callStudent('get', '/classes/today', students[0].id);
+  assertCounts(classes.body.data.classes[0], [350, 350, 0]);
+});
+
+test('database overload returns a retryable service error instead of invalidating a student token', async () => {
+  const original = db.quizTaker.findUnique;
+  try {
+    for (const code of ['P2024', 'P1001', 'P2028']) {
+      db.quizTaker.findUnique = async () => { throw Object.assign(new Error('Database unavailable'), { code }); };
+      const res = await callStudent('get', '/classes/today', 'premium-present');
+      assert.equal(res.statusCode, 503);
+      assert.match(res.body.message, /try again/);
+    }
+  } finally { db.quizTaker.findUnique = original; }
 });
 
 test('Lite, Pro, Pro Max, and legacy premium students can mark attendance without Pro access', async () => {
@@ -338,12 +382,51 @@ test('sessions close at exactly three hours from creation even when a window ope
   assert.equal(attendanceSessionState({ ...session, status: 'cancelled' }, new Date('2026-11-30T13:00:00Z')).status, 'cancelled');
 });
 
-test('shorter attendance windows also close at their exact deadline', () => {
+test('attendance windows close at exactly 30 minutes, including legacy three-hour windows', () => {
   const session = { ...sessions[0], createdAt: new Date('2026-11-30T10:00:00Z'), windowOpenedAt: new Date('2026-11-30T10:05:00Z'), windowDurationMinutes: 30 };
   const ended = attendanceSessionState(session, new Date('2026-11-30T10:35:00Z'));
   assert.equal(ended.status, 'completed');
   assert.equal(ended.windowIsOpen, false);
   assert.equal(ended.windowClosedAt.toISOString(), '2026-11-30T10:35:00.000Z');
+  const legacy = { ...session, windowDurationMinutes: 180 };
+  assert.equal(attendanceSessionState(legacy, new Date('2026-11-30T10:34:59.999Z')).windowIsOpen, true);
+  const legacyEnded = attendanceSessionState(legacy, new Date('2026-11-30T10:35:00Z'));
+  assert.equal(legacyEnded.windowIsOpen, false);
+  assert.equal(legacyEnded.windowDurationMinutes, 30);
+  assert.equal(legacyEnded.windowClosedAt.toISOString(), '2026-11-30T10:35:00.000Z');
+});
+
+test('open and restart enforce 30 minutes and reject duration overrides without writing', async () => {
+  sessions[0].windowIsOpen = false;
+  sessions[0].status = 'completed';
+  sessions[0].windowDurationMinutes = 180;
+  for (const action of ['open', 'restart']) {
+    for (const durationMinutes of [1, 15, 31, 180, 1440, '30', null]) {
+      const rejected = await call(adminRouter, 'patch', '/sessions/:sessionId/:action', {
+        params: { sessionId: 'session', action }, body: { durationMinutes },
+      });
+      assert.equal(rejected.statusCode, 400);
+      assert.equal(writes, 0);
+    }
+  }
+  const opened = await call(adminRouter, 'patch', '/sessions/:sessionId/:action', {
+    params: { sessionId: 'session', action: 'open' },
+  });
+  assert.equal(opened.statusCode, 200);
+  assert.equal(sessions[0].windowDurationMinutes, 30);
+  assert.equal(opened.body.data.autoClosesAt - opened.body.data.attendanceWindow.openedAt, 30 * 60000);
+});
+
+test('students cannot mark a legacy longer window once 30 minutes have elapsed', async () => {
+  sessions[0].createdAt = new Date(Date.now() - 40 * 60000);
+  sessions[0].windowOpenedAt = new Date(Date.now() - 31 * 60000);
+  sessions[0].windowDurationMinutes = 180;
+  const classes = await callStudent('get', '/classes/today', 'premium-absent');
+  assert.equal(classes.body.data.classes[0].attendanceWindow.durationMinutes, 30);
+  assert.equal(classes.body.data.classes[0].attendanceWindow.isOpen, false);
+  const marked = await callStudent('post', '/sessions/:sessionId/mark', 'premium-absent', { params: { sessionId: 'session' } });
+  assert.equal(marked.statusCode, 409);
+  assert.equal(writes, 0);
 });
 
 test('expired sessions display as completed everywhere and cannot be reopened or checked into', async () => {
@@ -366,12 +449,12 @@ test('reopening before the deadline preserves the original expiry and clears the
   sessions[0].createdAt = new Date(Date.now() - 2 * 60 * 60000);
   const expiry = attendanceSessionState(sessions[0]).expiresAt;
   await call(adminRouter, 'patch', '/sessions/:sessionId/:action', { params: { sessionId: 'session', action: 'close' } });
-  const reopened = await call(adminRouter, 'patch', '/sessions/:sessionId/:action', { params: { sessionId: 'session', action: 'open' }, body: { durationMinutes: 180 } });
+  const reopened = await call(adminRouter, 'patch', '/sessions/:sessionId/:action', { params: { sessionId: 'session', action: 'open' }, body: { durationMinutes: 30 } });
   assert.equal(reopened.statusCode, 200);
   assert.equal(reopened.body.data.attendanceWindow.isOpen, true);
   assert.equal(reopened.body.data.attendanceWindow.closedAt, null);
   assert.equal(reopened.body.data.expiresAt.getTime(), expiry.getTime());
-  assert.equal(reopened.body.data.autoClosesAt.getTime(), expiry.getTime());
+  assert.equal(reopened.body.data.autoClosesAt - reopened.body.data.attendanceWindow.openedAt, 30 * 60000);
 });
 
 test('70 percent passes, lower rates fail without rounding, and students with no completed classes remain pending', () => {
@@ -381,7 +464,7 @@ test('70 percent passes, lower rates fail without rounding, and students with no
   assert.equal(attendanceBenchmarkStatus(0, 0), 'pending');
 });
 
-test('an admin starts a fresh three-hour window for only the selected expired class, retaining its records and creation time', async () => {
+test('an admin starts a fresh 30-minute window for only the selected expired class, retaining its records and creation time', async () => {
   sessions[0].createdAt = new Date(Date.now() - 12 * 60 * 60000);
   sessions.push({ ...structuredClone(sessions[0]), id: 'untouched' });
   const originalCreatedAt = sessions[0].createdAt.getTime();
@@ -391,7 +474,8 @@ test('an admin starts a fresh three-hour window for only the selected expired cl
   assert.equal(res.statusCode, 200);
   assert.equal(res.body.data.status, 'ongoing');
   assert.equal(res.body.data.attendanceWindow.isOpen, true);
-  assert.equal(res.body.data.attendanceWindow.durationMinutes, 180);
+  assert.equal(res.body.data.attendanceWindow.durationMinutes, 30);
+  assert.equal(res.body.data.autoClosesAt - res.body.data.attendanceWindow.openedAt, 30 * 60000);
   assert.equal(res.body.data.expiresAt - res.body.data.attendanceWindow.openedAt, SESSION_LIFETIME_MS);
   assert.equal(sessions[0].createdAt.getTime(), originalCreatedAt);
   assert.deepEqual(sessions[1], otherSession);
@@ -414,7 +498,7 @@ test('an admin starts a fresh three-hour window for only the selected expired cl
   const marked = await callStudent('post', '/sessions/:sessionId/mark', 'premium-absent', { params: { sessionId: 'session' } });
   assert.equal(marked.statusCode, 200);
   assert.equal(records.length, existingRecords.length + 1);
-  const elapsed = attendanceSessionState(sessions[0], res.body.data.expiresAt);
+  const elapsed = attendanceSessionState(sessions[0], res.body.data.autoClosesAt);
   assert.equal(elapsed.status, 'completed');
   assert.equal(elapsed.windowIsOpen, false);
 });

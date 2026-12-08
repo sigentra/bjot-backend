@@ -38,6 +38,17 @@ test('different premium students can submit the same mock concurrently', async (
   }
 });
 
+test('500 assigned mock candidates never serialize behind a class-wide paper lock', async () => {
+  const { db } = setup();
+  const entered = deferred(), release = deferred();
+  let active = 0;
+  const candidates = Array.from({ length: 500 }, (_, i) => assignedQuizTransaction(db, {
+    ...identity, quizTakerId: `student-${i}`,
+  }, async () => { if (++active === 500) entered.resolve(); await release.promise; }));
+  try { await within(entered.promise); assert.equal(active, 500); }
+  finally { release.resolve(); await Promise.all(candidates); }
+});
+
 test('duplicate requests for one student stay serialized and see the first completed result', async () => {
   const { db } = setup();
   const entered = deferred(), release = deferred();

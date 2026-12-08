@@ -30,17 +30,22 @@ const transporter = nodemailer.createTransport({
 */
 
 /**
- * Send access code email to premium students
+ * Send an access code welcome email or a reminder for an existing student.
  * @param {string} email - Recipient email
  * @param {string} name - Recipient name
  * @param {string} accessCode - Generated access code
  */
-const sendAccessCodeEmail = async (email, name, accessCode) => {
+const sendAccessCodeEmail = async (email, name, accessCode, { resend = false } = {}) => {
   try {
+    const intro = resend
+      ? 'You requested a reminder of your BJOT student access code. Use your existing code below to sign in.'
+      : 'Your premium account has been successfully created. You can now access all assigned exams using your unique access code.';
+    const portalUrl = process.env.STUDENT_APP_URL || process.env.FRONTEND_URL || 'http://localhost:3000';
+    const loginUrl = new URL('/login', portalUrl).toString();
     const mailOptions = {
       from: `"BJOT Admin" <${process.env.SMTP_USER}>`,
       to: email,
-      subject: 'Your BJOT Student Access Code',
+      subject: resend ? 'Your BJOT access code reminder' : 'Your BJOT Student Access Code',
       html: `
         <!DOCTYPE html>
         <html>
@@ -102,15 +107,15 @@ const sendAccessCodeEmail = async (email, name, accessCode) => {
         <body>
           <div class="container">
             <div class="header">
-              <h1>Welcome to BJOT Student</h1>
+              <h1>${resend ? 'Your BJOT student access code' : 'Welcome to BJOT Student'}</h1>
             </div>
             <div class="content">
-              <p>Hello ${name || 'Student'},</p>
+              <p>Hello ${escapeHtml(name || 'Student')},</p>
               
-              <p>Your premium account has been successfully created. You can now access all assigned exams using your unique access code.</p>
+              <p>${intro}</p>
               
               <div class="access-code">
-                ${accessCode}
+                ${escapeHtml(accessCode)}
               </div>
               
               <p><strong>How to use your access code:</strong></p>
@@ -124,12 +129,12 @@ const sendAccessCodeEmail = async (email, name, accessCode) => {
               <ul>
                 <li>Keep this access code secure and do not share it with others</li>
                 <li>You can use this code to login anytime</li>
-                <li>If you forget your code, contact your administrator</li>
+                <li>If you forget your code, use “Resend access code” on the login page</li>
               </ul>
               
               <div style="text-align: center;">
-                <a href="${process.env.FRONTEND_URL || 'http://localhost:3000'}" class="button">
-                  Go to BJOT Student Website
+                <a href="${escapeHtml(loginUrl)}" class="button">
+                  Go to BJOT Student Login
                 </a>
               </div>
             </div>
@@ -144,7 +149,7 @@ const sendAccessCodeEmail = async (email, name, accessCode) => {
       text: `
 Hello ${name || 'Student'},
 
-Your premium account has been successfully created!
+${intro}
 
 Your Access Code: ${accessCode}
 
@@ -154,7 +159,7 @@ How to login:
 
 Keep this code secure and do not share it with others.
 
-Visit: ${process.env.FRONTEND_URL || 'http://localhost:3000'}
+Visit: ${loginUrl}
 
 Best regards,
 BJOT Tech Support Team

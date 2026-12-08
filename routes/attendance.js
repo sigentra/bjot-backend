@@ -2,7 +2,7 @@ const express = require('express');
 const { verifyAdmin } = require('../middleware/auth');
 const prisma = require('../utils/database');
 const { subscriptionFor } = require('../utils/subscriptions');
-const { ATTENDANCE_BENCHMARK, restartHistory, attendanceBenchmarkStatus, attendanceSessionExpiresAt, attendanceSessionState, attendanceStudentWhere, summarizeAttendance, withAttendanceCounts } = require('../utils/attendance');
+const { ATTENDANCE_BENCHMARK, ATTENDANCE_WINDOW_MINUTES, restartHistory, attendanceBenchmarkStatus, attendanceSessionExpiresAt, attendanceSessionState, attendanceStudentWhere, summarizeAttendance, withAttendanceCounts } = require('../utils/attendance');
 
 const router = express.Router();
 const departments = ['Sciences', 'Arts', 'Commercial'];
@@ -200,13 +200,15 @@ router.patch('/sessions/:sessionId/:action', async (req, res) => {
     if (opening && !restarting && now >= attendanceSessionExpiresAt(session)) {
       return res.status(409).json({ success: false, message: 'This attendance session has expired. Use Start fresh session for today’s class.' });
     }
-    if (session.windowIsOpen === opening) return res.json({ success: true, data: serializeSession(session) });
-    const durationMinutes = restarting ? 180 : req.body?.durationMinutes;
+    const durationMinutes = req.body?.durationMinutes;
     const bufferMinutes = req.body?.bufferMinutes;
-    if (opening && ((durationMinutes !== undefined && (!Number.isInteger(durationMinutes) || durationMinutes < 1 || durationMinutes > 1440)) ||
-      (bufferMinutes !== undefined && (!Number.isInteger(bufferMinutes) || bufferMinutes < 0 || bufferMinutes > 1440)))) {
+    if (opening && durationMinutes !== undefined && durationMinutes !== ATTENDANCE_WINDOW_MINUTES) {
+      return res.status(400).json({ success: false, message: 'Attendance windows must be 30 minutes' });
+    }
+    if (opening && bufferMinutes !== undefined && (!Number.isInteger(bufferMinutes) || bufferMinutes < 0 || bufferMinutes > 1440)) {
       return res.status(400).json({ success: false, message: 'Invalid attendance window duration' });
     }
+    if (session.windowIsOpen === opening) return res.json({ success: true, data: serializeSession(session) });
     const updated = await prisma.attendanceSession.update({
       where: { id: sessionId, ...(restarting ? { updatedAt: savedSession.updatedAt } : {}) },
       data: {
@@ -214,7 +216,7 @@ router.patch('/sessions/:sessionId/:action', async (req, res) => {
         windowIsOpen: opening,
         ...(opening ? {
           windowOpenedAt: now, windowOpenedById: req.admin.id, windowClosedAt: null, windowClosedById: null, status: 'ongoing',
-          windowDurationMinutes: durationMinutes ?? session.windowDurationMinutes,
+          windowDurationMinutes: ATTENDANCE_WINDOW_MINUTES,
           windowBufferMinutes: bufferMinutes ?? session.windowBufferMinutes,
         } : { windowClosedAt: now, windowClosedById: req.admin.id, status: 'completed' }),
         windowHistory: { create: { action: restarting ? 'restarted' : opening ? 'opened' : 'closed', timestamp: now, adminId: req.admin.id } },

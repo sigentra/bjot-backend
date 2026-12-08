@@ -2,6 +2,7 @@ const express = require('express');
 const { verifyQuizTaker } = require('../middleware/auth');
 const prisma = require('../utils/database');
 const { restartHistory, attendanceSessionState, withAttendanceCounts } = require('../utils/attendance');
+const { isDatabaseUnavailable } = require('../utils/service-errors');
 
 const router = express.Router();
 
@@ -36,14 +37,14 @@ function serializeSession(session) {
 async function studentContext(id) {
   const student = await prisma.quizTaker.findUnique({
     where: { id },
-    select: { id: true, department: true, questionSets: { select: { questionSetId: true } } },
+    select: { id: true, name: true, email: true, department: true, questionSets: { select: { questionSetId: true } } },
   });
   return student && { ...student, subjectIds: student.questionSets.map((item) => item.questionSetId) };
 }
 
 function sendError(res, error, message) {
   console.error(message, error);
-  return res.status(500).json({ success: false, message });
+  return res.status(isDatabaseUnavailable(error) ? 503 : 500).json({ success: false, message });
 }
 
 router.use(verifyQuizTaker);
@@ -163,8 +164,10 @@ router.get('/attendance/history', async (req, res) => {
 
 router.post('/sessions/:sessionId/mark', async (req, res) => {
   try {
-    const student = await studentContext(req.quizTaker.id);
-    const savedSession = await prisma.attendanceSession.findUnique({ where: { id: req.params.sessionId }, include: { windowHistory: restartHistory } });
+    const [student, savedSession] = await Promise.all([
+      studentContext(req.quizTaker.id),
+      prisma.attendanceSession.findUnique({ where: { id: req.params.sessionId }, include: { windowHistory: restartHistory } }),
+    ]);
     const session = savedSession && attendanceSessionState(savedSession);
     if (!student || !session || student.department !== session.department || !student.subjectIds.includes(session.questionSetId)) {
       return res.status(404).json({ success: false, message: 'Class session not found' });
@@ -172,27 +175,20 @@ router.post('/sessions/:sessionId/mark', async (req, res) => {
     if (session.date.toISOString().slice(0, 10) !== lagosToday().value || !session.windowIsOpen || !session.windowOpenedAt) {
       return res.status(409).json({ success: false, message: 'The attendance window is closed' });
     }
-    const existing = await prisma.attendanceRecord.findUnique({
-      where: { unique_session_student: { sessionId: session.id, studentId: student.id } },
-    });
-    if (existing) return res.status(409).json({ success: false, message: 'Attendance has already been marked' });
-
-    const identity = await prisma.quizTaker.findUnique({ where: { id: student.id }, select: { name: true, email: true } });
     const now = new Date();
     if (!attendanceSessionState(savedSession, now).windowIsOpen) {
       return res.status(409).json({ success: false, message: 'The attendance window has expired' });
     }
     const minutesElapsed = (now.getTime() - session.windowOpenedAt.getTime()) / 60000;
     const record = await prisma.attendanceRecord.create({ data: {
-      sessionId: session.id, studentId: student.id, studentName: identity.name || identity.email,
-      studentEmail: identity.email, department: session.department, status: 'present',
+      sessionId: session.id, studentId: student.id, studentName: student.name || student.email,
+      studentEmail: student.email, department: session.department, status: 'present',
       markedBy: 'student', markedAt: now, isLate: minutesElapsed > session.windowBufferMinutes,
       minutesLate: Math.max(0, Math.floor(minutesElapsed - session.windowBufferMinutes)),
     } });
-    const [{ totalStudents, presentCount, absentCount }] = await withAttendanceCounts(prisma, [session]);
-    await prisma.attendanceSession.update({
-      where: { id: session.id }, data: { totalStudents, presentCount, absentCount },
-    });
+    // The unique (session, student) constraint arbitrates duplicate requests.
+    // Counts are derived on reads; checking in never locks the class's shared row
+    // or loads its entire roster, so different students can write independently.
     return res.json({ success: true, data: { ...record, _id: record.id } });
   } catch (error) {
     if (error.code === 'P2002') return res.status(409).json({ success: false, message: 'Attendance has already been marked' });

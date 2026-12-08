@@ -3,6 +3,8 @@ const prisma = require('../utils/database');
 const { verifyQuizTaker } = require('../middleware/auth');
 const { publicQuestion, gradeQuestions } = require('../utils/public-exam');
 const { GAME_IDS, TIME_ATTACK_SECONDS, weeklyWindow, scoreAnswer, buildLeaderboard } = require('../utils/games');
+const { orderedQuestions } = require('../utils/question-order');
+const { isDatabaseUnavailable } = require('../utils/service-errors');
 const router = express.Router();
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const eligible = { type: 'multiple-choice', isArchived: false };
@@ -10,7 +12,7 @@ const fail = (status, message) => { throw Object.assign(new Error(message), { st
 const handle = fn => async (req, res) => {
   try { await fn(req, res); } catch (error) {
     if (!error.status) console.error('Game request failed:', error);
-    res.status(error.status || 500).json({ message: error.status ? error.message : 'Unable to complete game request. Please try again.' });
+    res.status(error.status || (isDatabaseUnavailable(error) ? 503 : 500)).json({ message: error.status ? error.message : 'Unable to complete game request. Please try again.' });
   }
 };
 function lagosDayStart(now = new Date()) {
@@ -20,44 +22,60 @@ function lagosDayStart(now = new Date()) {
 
 router.use(verifyQuizTaker);
 
-async function nextQuestion(db, session) {
-  return db.question.findFirst({
-    where: { ...eligible, questionSetId: session.questionSetId, gameUsedQuestions: { none: { gameSessionId: session.id } } },
-    orderBy: [{ orderNum: 'asc' }, { id: 'asc' }],
-  });
+async function questionQueue(db, session) {
+  if (!session.questionOrder?.length) {
+    const available = await db.question.findMany({
+      where: { ...eligible, questionSetId: session.questionSetId, gameUsedQuestions: { none: { gameSessionId: session.id } } },
+      select: { id: true },
+    });
+    session.questionOrder = orderedQuestions(available, session.id).map(question => question.id);
+    await db.gameSession.update({ where: { id: session.id }, data: { questionOrder: session.questionOrder } });
+  }
+  // Read a small batch by primary key rather than rescan the subject after each
+  // answer. Persist the shuffled order so every server and refresh agrees.
+  const questions = [];
+  for (let offset = 0; offset < session.questionOrder.length && questions.length < 6; offset += 6) {
+    const ids = session.questionOrder.slice(offset, offset + 6);
+    const available = await db.question.findMany({ where: { ...eligible, id: { in: ids }, questionSetId: session.questionSetId } });
+    const byId = new Map(available.map(question => [question.id, question]));
+    questions.push(...ids.map(id => byId.get(id)).filter(Boolean));
+  }
+  return questions.slice(0, 6);
 }
 
 function expiresAt(session) {
-  return session.gameType === 'time-attack' ? new Date(session.startedAt.getTime() + TIME_ATTACK_SECONDS * 1000) : null;
+  return session.gameType === 'time-attack' && session.timerStartedAt
+    ? new Date(session.timerStartedAt.getTime() + TIME_ATTACK_SECONDS * 1000) : null;
 }
 
 // Used by history/leaderboard as well, so abandoned timed rounds still finish at
 // their actual deadline, even when the browser is closed or crosses a week boundary.
 async function finishExpired() {
   await prisma.$executeRaw`UPDATE game_sessions SET status = 'completed',
-    completed_at = started_at + interval '120 seconds', duration = 120, updated_at = NOW()
+    completed_at = timer_started_at + (${TIME_ATTACK_SECONDS} * interval '1 second'), duration = ${TIME_ATTACK_SECONDS}, updated_at = NOW()
     WHERE game_type = 'time-attack' AND status = 'active'
-      AND started_at + interval '120 seconds' <= NOW()`;
+      AND timer_started_at + (${TIME_ATTACK_SECONDS} * interval '1 second') <= NOW()`;
 }
 
 async function finish(db, session, status, at = new Date()) {
   return db.gameSession.update({ where: { id: session.id }, data: {
-    status, completedAt: at, duration: Math.max(0, Math.floor((at - session.startedAt) / 1000)),
+    status, completedAt: at, duration: Math.max(0, Math.floor((at - (session.timerStartedAt || session.startedAt)) / 1000)),
   } });
 }
 
-async function payload(db, original) {
+async function payload(db, original, preparedQuestions) {
   let session = original;
   const deadline = expiresAt(session);
   if (session.status === 'active' && deadline && deadline <= new Date()) session = await finish(db, session, 'completed', deadline);
-  let question = session.status === 'active' ? await nextQuestion(db, session) : null;
-  if (session.status === 'active' && !question) session = await finish(db, session, 'completed');
+  const questions = session.status === 'active' ? preparedQuestions || await questionQueue(db, session) : [];
+  if (session.status === 'active' && !questions.length) session = await finish(db, session, 'completed');
   return { session: {
     id: session.id, gameType: session.gameType, subject: session.subject,
     currentScore: session.currentScore, goalScore: session.goalScore, status: session.status,
     questionsAnswered: session.questionsAnswered, correctAnswers: session.correctAnswers,
     startedAt: session.startedAt, completedAt: session.completedAt, expiresAt: deadline,
-    question: question ? publicQuestion(question) : null,
+    question: questions[0] ? publicQuestion(questions[0]) : null,
+    upcomingQuestions: questions.slice(1).map(publicQuestion),
   }, serverTime: new Date().toISOString() };
 }
 
@@ -71,7 +89,7 @@ async function withSession(req, action) {
     const session = await db.gameSession.findUnique({ where: { id: req.params.id } });
     if (!GAME_IDS.includes(session.gameType)) fail(404, 'Game session not found');
     return action(db, session);
-  });
+  }, { maxWait: 10_000, timeout: 20_000 });
 }
 
 router.get('/subjects', handle(async (_req, res) => {
@@ -105,13 +123,37 @@ router.post('/start', handle(async (req, res) => {
       currentScore: gameType === 'scholars-wager' ? 100 : 0, goalScore: 1000,
     } });
     return { session: { id: session.id }, resumed };
-  });
+  }, { maxWait: 10_000, timeout: 20_000 });
   res.status(result.resumed ? 200 : 201).json(result);
 }));
 
 router.get('/sessions/:id', handle(async (req, res) => {
-  res.json(await withSession(req, (db, session) => {
+  res.json(await withSession(req, async (db, session) => {
     if (req.quizTaker.accountType !== 'premium' && session.gameType !== 'scholars-wager') fail(403, 'Subscribe to the premium class to play this game');
+    // Older portal versions have no ready acknowledgement. Keep them playable
+    // during rollout, starting their clock only after their questions are read.
+    if (session.status === 'active' && session.gameType === 'time-attack' && !session.timerStartedAt && req.query.prepare !== 'true') {
+      const questions = await questionQueue(db, session);
+      if (!questions.length) return payload(db, session, []);
+      session = await db.gameSession.update({ where: { id: session.id }, data: { timerStartedAt: new Date() } });
+      return payload(db, session, questions);
+    }
+    return payload(db, session);
+  }));
+}));
+
+// Called only after the first question is loaded. Row locking makes refreshes
+// and multiple tabs idempotent: the original clock can never be restarted.
+router.post('/sessions/:id/ready', handle(async (req, res) => {
+  res.json(await withSession(req, async (db, session) => {
+    if (session.gameType !== 'time-attack') fail(400, 'This round has no timer');
+    if (req.quizTaker.accountType !== 'premium') fail(403, 'Subscribe to the premium class to play this game');
+    if (session.status === 'active' && !session.timerStartedAt) {
+      const questions = await questionQueue(db, session);
+      if (!questions.length) return payload(db, session, []);
+      session = await db.gameSession.update({ where: { id: session.id }, data: { timerStartedAt: new Date() } });
+      return payload(db, session, questions);
+    }
     return payload(db, session);
   }));
 }));
@@ -121,8 +163,10 @@ router.post('/sessions/:id/answer', handle(async (req, res) => {
     if (req.quizTaker.accountType !== 'premium' && session.gameType !== 'scholars-wager') fail(403, 'Subscribe to the premium class to play this game');
     const deadline = expiresAt(session);
     if (session.status !== 'active' || (deadline && deadline <= new Date())) return payload(db, session);
-    const question = await nextQuestion(db, session);
-    if (!question) return payload(db, session);
+    if (session.gameType === 'time-attack' && !session.timerStartedAt) fail(409, 'Load the round before answering');
+    const questions = await questionQueue(db, session);
+    const question = questions[0];
+    if (!question) return payload(db, session, []);
     const { questionId, answer, wager } = req.body || {};
     if (questionId !== question.id) fail(409, 'This question has already been answered. Reload the round to continue.');
     if (typeof answer !== 'string' || answer.length > 500 || !publicQuestion(question).options.includes(answer)) fail(400, 'Choose one of the available answers');
@@ -134,10 +178,12 @@ router.post('/sessions/:id/answer', handle(async (req, res) => {
       isCorrect: correct, pointsChange: scored.change } });
     const updated = await db.gameSession.update({ where: { id: session.id }, data: {
       currentScore: scored.currentScore, status: scored.status,
+      questionOrder: session.questionOrder.slice(session.questionOrder.indexOf(questionId) + 1),
       questionsAnswered: { increment: 1 }, correctAnswers: { increment: correct ? 1 : 0 },
-      ...(scored.status !== 'active' ? { completedAt: new Date(), duration: Math.floor((Date.now() - session.startedAt.getTime()) / 1000) } : {}),
+      ...(scored.status !== 'active' ? { completedAt: new Date(), duration: Math.floor((Date.now() - (session.timerStartedAt || session.startedAt).getTime()) / 1000) } : {}),
     } });
-    return { ...await payload(db, updated), feedback: { correct, pointsChange: scored.change } };
+    const next = questions.length > 1 || !updated.questionOrder.length ? questions.slice(1) : undefined;
+    return { ...await payload(db, updated, next), feedback: { correct, pointsChange: scored.change } };
   });
   res.json(result);
 }));

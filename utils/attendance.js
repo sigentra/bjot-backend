@@ -1,5 +1,6 @@
 const ATTENDANCE_BENCHMARK = { passPercentage: 70, startDate: '2026-11-30' };
 const SESSION_LIFETIME_MS = 3 * 60 * 60 * 1000;
+const ATTENDANCE_WINDOW_MINUTES = 30;
 const restartHistory = { where: { action: 'restarted' }, orderBy: { timestamp: 'desc' }, take: 1 };
 
 function attendanceSessionExpiresAt(session) {
@@ -13,6 +14,9 @@ function attendanceSessionExpiresAt(session) {
 // the server is asleep at the deadline. Only an explicit admin restart starts a
 // fresh lifetime; ordinary reopening preserves the existing deadline.
 function attendanceSessionState(session, now = new Date()) {
+  // Enforce the fixed window for existing sessions too, including records saved
+  // by older versions that restarted attendance for three hours.
+  session = { ...session, windowDurationMinutes: ATTENDANCE_WINDOW_MINUTES };
   const expiresAt = attendanceSessionExpiresAt(session);
   const windowEndsAt = session.windowIsOpen && session.windowOpenedAt
     ? new Date(new Date(session.windowOpenedAt).getTime() + session.windowDurationMinutes * 60000)
@@ -97,4 +101,4 @@ async function withAttendanceCounts(db, sessions, now = new Date()) {
   });
 }
 
-module.exports = { ATTENDANCE_BENCHMARK, SESSION_LIFETIME_MS, restartHistory, attendanceSessionExpiresAt, attendanceSessionState, attendanceBenchmarkStatus, attendanceStudentWhere, summarizeAttendance, withAttendanceCounts };
+module.exports = { ATTENDANCE_BENCHMARK, SESSION_LIFETIME_MS, ATTENDANCE_WINDOW_MINUTES, restartHistory, attendanceSessionExpiresAt, attendanceSessionState, attendanceBenchmarkStatus, attendanceStudentWhere, summarizeAttendance, withAttendanceCounts };
