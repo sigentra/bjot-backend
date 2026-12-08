@@ -1,13 +1,15 @@
 // utils/database.js
 const { PrismaClient } = require('@prisma/client');
+const { databaseUrl } = require('./database-options');
 
-const prisma = new PrismaClient({
+// Reuse one pool throughout a warm server process, including module reloads.
+// Let process termination close sockets; disconnecting an idle serverless
+// instance forces reconnects when the next request arrives.
+const key = Symbol.for('bjot.prisma');
+const datasourceUrl = databaseUrl(process.env.DATABASE_URL, process.env.PRISMA_CONNECTION_LIMIT);
+const prisma = globalThis[key] || (globalThis[key] = new PrismaClient({
+  ...(datasourceUrl ? { datasourceUrl } : {}),
   log: process.env.NODE_ENV === 'development' ? ['query', 'error', 'warn'] : ['error'],
-});
-
-// Graceful shutdown
-process.on('beforeExit', async () => {
-  await prisma.$disconnect();
-});
+}));
 
 module.exports = prisma;

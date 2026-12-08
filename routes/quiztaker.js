@@ -3,7 +3,7 @@ const router = express.Router();
 const { verifyQuizTaker } = require("../middleware/auth");
 const prisma = require('../utils/database');
 const { subscriptionFor } = require('../utils/subscriptions');
-const { calculateStreak } = require('../utils/streak');
+const { calculateStreak, activityDays } = require('../utils/streak');
 const { selectedSubjects, selectionError } = require('../utils/mock-subjects');
 const { assignedQuizTransaction, isAssignedQuizBusyError } = require('../utils/assigned-quiz-transaction');
 const { saveAssignedAnswers } = require('../utils/assigned-quiz-answers');
@@ -21,19 +21,7 @@ router.use(['/quiz', '/submission'], verifyQuizTaker, (req, res, next) => {
 router.get('/streak', verifyQuizTaker, async (req, res) => {
   try {
     const studentId = req.quizTaker.id;
-    const [attendance, quizzes, cbt, study, games] = await Promise.all([
-      prisma.attendanceRecord.findMany({ where: { studentId, status: 'present' }, select: { markedAt: true } }),
-      prisma.quizTakenHistory.findMany({ where: { quizTakerId: studentId }, select: { completedAt: true } }),
-      prisma.cbtSubmission.findMany({ where: { quizTakerId: studentId, submittedAt: { not: null } }, select: { submittedAt: true } }),
-      prisma.studyAttempt.findMany({ where: { studentId, submittedAt: { not: null } }, select: { submittedAt: true } }),
-      prisma.gameSession.findMany({ where: { userId: studentId, status: { in: ['won', 'lost', 'completed'] },
-        questionsAnswered: { gt: 0 }, completedAt: { not: null } }, select: { completedAt: true } }),
-    ]);
-    const timestamps = [
-      ...attendance.map((item) => item.markedAt), ...quizzes.map((item) => item.completedAt),
-      ...cbt.map((item) => item.submittedAt), ...study.map((item) => item.submittedAt),
-      ...games.map((item) => item.completedAt),
-    ];
+    const timestamps = await activityDays(prisma, studentId);
     res.set('Cache-Control', 'no-store').json({ success: true, streak: calculateStreak(timestamps) });
   } catch (error) {
     console.error('Student streak error:', error);

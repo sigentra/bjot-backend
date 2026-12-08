@@ -66,38 +66,26 @@ function summarizeAttendance(students, records) {
 // students, and an account's access or subject combination can change later.
 async function withAttendanceCounts(db, sessions, now = new Date()) {
   if (!sessions.length) return [];
-  const [students, records] = await Promise.all([
-    db.quizTaker.findMany({
-      where: attendanceStudentWhere({
-        department: { in: [...new Set(sessions.map((session) => session.department))] },
-        questionSetId: { in: [...new Set(sessions.map((session) => session.questionSetId))] },
-      }, now),
-      select: { id: true, department: true, questionSets: { select: { questionSetId: true } } },
-    }),
-    db.attendanceRecord.findMany({
-      where: { sessionId: { in: [...new Set(sessions.map((session) => session.id))] } },
-      select: { sessionId: true, studentId: true, status: true },
-    }),
-  ]);
-  const rosters = new Map();
-  for (const student of students) {
-    for (const { questionSetId } of student.questionSets) {
-      const key = `${student.department}:${questionSetId}`;
-      if (!rosters.has(key)) rosters.set(key, []);
-      rosters.get(key).push(student);
-    }
-  }
-  const recordsBySession = new Map();
-  for (const record of records) {
-    if (!recordsBySession.has(record.sessionId)) recordsBySession.set(record.sessionId, []);
-    recordsBySession.get(record.sessionId).push(record);
-  }
+  const ids = [...new Set(sessions.map(session => session.id))];
+  // Aggregate in PostgreSQL instead of returning every eligible student, their
+  // subjects, and every attendance record for each student's refresh.
+  const rows = await db.$queryRaw`
+    SELECT s.id AS "sessionId", count(q.id)::int AS "totalStudents",
+      (count(r.id) FILTER (WHERE r.status = 'present'))::int AS "presentCount",
+      (count(r.id) FILTER (WHERE r.status = 'excused'))::int AS "excusedCount"
+    FROM attendance_sessions s
+    LEFT JOIN quiz_taker_question_sets enrollment ON enrollment.question_set_id = s.question_set_id
+    LEFT JOIN quiz_takers q ON q.id = enrollment.quiz_taker_id
+      AND q.department = s.department AND q.is_active = true AND q.account_type = 'premium'
+      AND (q.subscription_expires_at IS NULL OR q.subscription_expires_at > ${now})
+    LEFT JOIN attendance_records r ON r.session_id = s.id AND r.student_id = q.id
+    WHERE s.id = ANY(${ids}::uuid[])
+    GROUP BY s.id`;
+  const countsBySession = new Map(rows.map(row => [row.sessionId, row]));
   return sessions.map((session) => {
-    const { counts } = summarizeAttendance(
-      rosters.get(`${session.department}:${session.questionSetId}`) || [],
-      recordsBySession.get(session.id) || [],
-    );
-    return { ...attendanceSessionState(session, now), ...counts };
+    const { totalStudents = 0, presentCount = 0, excusedCount = 0 } = countsBySession.get(session.id) || {};
+    return { ...attendanceSessionState(session, now), totalStudents, presentCount,
+      absentCount: Math.max(0, totalStudents - presentCount - excusedCount) };
   });
 }
 

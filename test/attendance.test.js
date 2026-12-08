@@ -37,6 +37,25 @@ function sessionResult(session, args = {}) {
   };
 }
 const db = {
+  $queryRaw: async (parts, now, ids) => {
+    const sql = parts.join('?');
+    assert.match(sql, /count\(q\.id\)::int/);
+    assert.match(sql, /enrollment\.question_set_id = s\.question_set_id/);
+    assert.match(sql, /q\.department = s\.department AND q\.is_active = true AND q\.account_type = 'premium'/);
+    assert.match(sql, /q\.subscription_expires_at IS NULL OR q\.subscription_expires_at > \?/);
+    assert.match(sql, /r\.session_id = s\.id AND r\.student_id = q\.id/);
+    assert.match(sql, /s\.id = ANY\(\?::uuid\[\]\)/);
+    return sessions.filter(session => ids.includes(session.id)).map(session => {
+      const eligible = students.filter(student => matches(student, attendanceStudentWhere({
+        department: session.department, questionSetId: session.questionSetId,
+      }, now)));
+      const eligibleIds = new Set(eligible.map(student => student.id));
+      const attendance = records.filter(record => record.sessionId === session.id && eligibleIds.has(record.studentId));
+      return { sessionId: session.id, totalStudents: eligible.length,
+        presentCount: attendance.filter(record => record.status === 'present').length,
+        excusedCount: attendance.filter(record => record.status === 'excused').length };
+    });
+  },
   quizTaker: {
     findUnique: async ({ where }) => students.find((student) => student.id === where.id) || null,
     findMany: async ({ where }) => students.filter((student) => matches(student, where)),

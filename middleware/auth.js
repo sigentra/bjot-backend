@@ -2,6 +2,15 @@ const jwt = require('jsonwebtoken');
 const prisma = require('../utils/database');
 const { subscriptionFor } = require('../utils/subscriptions');
 const { isDatabaseUnavailable } = require('../utils/service-errors');
+const { singleFlight } = require('../utils/single-flight');
+
+const readStudent = singleFlight((id) => prisma.quizTaker.findUnique({
+  where: { id },
+  select: {
+    id: true, email: true, accountType: true, subscriptionPlanId: true,
+    subscriptionLevel: true, subscriptionExpiresAt: true, isActive: true,
+  },
+}));
 
 function authenticationError(res, error) {
   if (['JsonWebTokenError', 'TokenExpiredError', 'NotBeforeError'].includes(error.name)) {
@@ -74,18 +83,7 @@ exports.verifyQuizTaker = async (req, res, next) => {
       });
     }
 
-    const quizTaker = await prisma.quizTaker.findUnique({
-      where: { id: decoded.id },
-      select: {
-        id: true,
-        email: true,
-        accountType: true,
-        subscriptionPlanId: true,
-        subscriptionLevel: true,
-        subscriptionExpiresAt: true,
-        isActive: true,
-      },
-    });
+    const quizTaker = await readStudent(decoded.id);
 
     if (!quizTaker) {
       return res.status(401).json({

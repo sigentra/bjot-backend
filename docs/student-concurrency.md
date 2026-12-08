@@ -1,5 +1,40 @@
 # Student check-ins, mock exams, and game rollout
 
+## Connection-pool overload (P2024)
+
+A production trace reported Prisma's per-instance limit of three connections
+and a ten-second acquisition timeout. A subsequent read-only database check
+reported `max_connections = 60` and 18 current connections; that snapshot is not
+a peak-load capacity measurement.
+
+The backend reuses one Prisma client for a warm process. For a Supabase
+transaction-pool URL (port 6543 with `pgbouncer=true`) without an explicit
+`connection_limit`, it now uses five connections. Existing URL limits are
+preserved. `PRISMA_CONNECTION_LIMIT` can explicitly override the per-instance
+limit (1–20); size it with Supabase's pooler client/server limits and the number
+of warm instances. Acquisition timeouts are not increased by this change.
+
+Overlapping authentication requests for the same student share only their
+in-progress database lookup. The entry is removed on success or failure; later
+requests re-read current account and subscription state. JWT verification still
+runs for every request. Dashboard/header links disable protected-page
+prefetching to avoid triggering membership and page-data reads in the background.
+
+Streaks use one PostgreSQL query returning distinct Lagos activity dates instead
+of five concurrent activity-history reads. Attendance totals use one aggregate
+query returning counts rather than transferring full class rosters and records
+to the app. Eligibility rules and current counts are preserved.
+
+Apply these runtime changes by redeploying the backend and student portal. No
+database migration is needed for the P2024 changes. Test files under
+`test/helpers/performance-sql.js` provide CTE-only fixtures that exercise the
+actual aggregate SQL without reading or changing real student data. The fixture
+queries were also verified directly in PostgreSQL. To run the automated SQL
+integration test, set `BJOT_TEST_DATABASE_URL` and run
+`node --test test/performance-sql.test.js`.
+
+## Attendance and mock concurrency
+
 Student check-ins insert only the student's attendance record. The unique
 `(session_id, student_id)` key rejects duplicate requests. They do not load the
 class roster or write the shared attendance session row. Class and history reads

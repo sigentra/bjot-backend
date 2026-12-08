@@ -34,4 +34,24 @@ function calculateStreak(timestamps, now = new Date()) {
   return { current, longest, completedToday, lastActiveDate: days.at(-1) || null, timezone: 'Africa/Lagos' };
 }
 
-module.exports = { calculateStreak, lagosDay };
+async function activityDays(db, studentId) {
+  // A dashboard load used to reserve up to five connections concurrently and
+  // transfer full activity histories just to deduplicate calendar days.
+  const rows = await db.$queryRaw`
+    SELECT DISTINCT to_char(activity_at AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Lagos', 'YYYY-MM-DD') AS day
+    FROM (
+      SELECT marked_at AS activity_at FROM attendance_records WHERE student_id = ${studentId}::uuid AND status = 'present'
+      UNION ALL
+      SELECT completed_at FROM quiz_taken_history WHERE quiz_taker_id = ${studentId}::uuid
+      UNION ALL
+      SELECT submitted_at FROM cbt_submissions WHERE quiz_taker_id = ${studentId}::uuid AND submitted_at IS NOT NULL
+      UNION ALL
+      SELECT submitted_at FROM study_attempts WHERE student_id = ${studentId}::uuid AND submitted_at IS NOT NULL
+      UNION ALL
+      SELECT completed_at FROM game_sessions WHERE user_id = ${studentId}::uuid
+        AND status IN ('won', 'lost', 'completed') AND questions_answered > 0 AND completed_at IS NOT NULL
+    ) activity WHERE activity_at IS NOT NULL`;
+  return rows.map(row => row.day);
+}
+
+module.exports = { calculateStreak, lagosDay, activityDays };
