@@ -829,8 +829,8 @@ router.post("/quiz/:quizId/submit", verifyQuizTaker, async (req, res) => {
 router.get("/submission/:submissionId", verifyQuizTaker, async (req, res) => {
   try {
     // Changed from: QuizSubmission.findById().populate()
-    const submission = await prisma.quizSubmission.findUnique({
-      where: { id: req.params.submissionId },
+    const findSubmission = (id) => prisma.quizSubmission.findUnique({
+      where: { id },
       include: {
         quiz: {
           include: {
@@ -848,6 +848,16 @@ router.get("/submission/:submissionId", verifyQuizTaker, async (req, res) => {
         questionSetOrder: { orderBy: { position: 'asc' } },
       }
     });
+
+    let submission = await findSubmission(req.params.submissionId);
+    if (!submission) {
+      // Older dashboard links used the history row ID rather than its submission.
+      const history = await prisma.quizTakenHistory.findFirst({
+        where: { id: req.params.submissionId, quizTakerId: req.quizTaker.id },
+        select: { submissionId: true },
+      });
+      if (history?.submissionId) submission = await findSubmission(history.submissionId);
+    }
 
     if (!submission) {
       return res.status(404).json({
@@ -1000,7 +1010,7 @@ router.get("/my-submissions", verifyQuizTaker, async (req, res) => {
       success: true,
       count: submissions.length,
       submissions: submissions.map((entry) => ({
-        id: entry.id,
+        id: entry.submissionId || entry.id,
         quizId: entry.quiz?.id,
         quizTitle: entry.quiz?.title || 'CBT Exam',
         score: entry.score || 0,
@@ -1024,7 +1034,7 @@ router.get('/analytics', verifyQuizTaker, async (req, res) => {
   try {
     const [quizzes, cbt, study] = await Promise.all([
       prisma.quizTakenHistory.findMany({ where: { quizTakerId: req.quizTaker.id },
-        select: { id: true, score: true, totalPoints: true, percentage: true, completedAt: true,
+        select: { id: true, submissionId: true, score: true, totalPoints: true, percentage: true, completedAt: true,
           quiz: { select: { title: true, examType: true } } } }),
       prisma.cbtSubmission.findMany({ where: { quizTakerId: req.quizTaker.id, submittedAt: { not: null } },
         select: { id: true, score: true, totalPoints: true, percentage: true, submittedAt: true,
@@ -1034,7 +1044,7 @@ router.get('/analytics', verifyQuizTaker, async (req, res) => {
           topic: { select: { id: true, name: true, questionSet: { select: { title: true } } } } } }),
     ]);
     const results = [
-      ...quizzes.map((entry) => ({ id: entry.id, type: 'mock', examType: entry.examType, title: entry.quiz?.title || 'Mock exam',
+      ...quizzes.map((entry) => ({ id: entry.submissionId || entry.id, type: 'mock', examType: entry.examType, title: entry.quiz?.title || 'Mock exam',
         score: entry.score, totalPoints: entry.totalPoints, percentage: Number(entry.percentage), completedAt: entry.completedAt })),
       ...cbt.map((entry) => ({ id: entry.id, type: 'cbt', title: entry.questionSets.length === 1 ? `${entry.questionSets[0].title} CBT` : 'CBT mock',
         score: entry.score, totalPoints: entry.totalPoints, percentage: Number(entry.percentage), completedAt: entry.submittedAt })),
