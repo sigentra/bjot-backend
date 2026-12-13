@@ -7,7 +7,7 @@ const { calculateStreak, activityDays } = require('../utils/streak');
 const { selectedSubjects, selectionError } = require('../utils/mock-subjects');
 const { assignedQuizTransaction, isAssignedQuizBusyError } = require('../utils/assigned-quiz-transaction');
 const { saveAssignedAnswers } = require('../utils/assigned-quiz-answers');
-const { orderedQuestions } = require('../utils/question-order');
+const { mockQuestionInclude, orderedMockQuestions } = require('../utils/mock-question-order');
 const { multiSubjectScores } = require('../utils/exam-scores');
 
 router.use(['/quiz', '/submission'], verifyQuizTaker, (req, res, next) => {
@@ -288,7 +288,8 @@ router.get("/quiz/:quizId/question-set/:questionSetOrder", verifyQuizTaker, asyn
             questions: {
               orderBy: {
                 orderNum: 'asc'
-              }
+              },
+              include: mockQuestionInclude,
             }
           }
         }
@@ -319,7 +320,7 @@ router.get("/quiz/:quizId/question-set/:questionSetOrder", verifyQuizTaker, asyn
     }
 
     const seed = JSON.stringify([assignedQuiz.id, assignedQuiz.startedAt]);
-    const questionsWithoutAnswers = orderedQuestions(questionSet.questions, seed).map((q, index) => ({
+    const questionsWithoutAnswers = orderedMockQuestions(questionSet, seed).map((q, index) => ({
       id: q.id,
       type: q.type,
       question: q.question,

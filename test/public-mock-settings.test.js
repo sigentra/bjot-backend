@@ -20,7 +20,10 @@ function matchesSession(session, where) {
     (!where.attempt || ('isNot' in where.attempt ? hasAttempt : !hasAttempt));
 }
 const db = {
-  quiz: { findMany: async () => [quiz], findUnique: async () => quiz },
+  quiz: { findMany: async () => [quiz], findUnique: async ({ include }) => {
+    assert.equal(include.questionSets.include.questions.include.originalQuestion.select.topic.select.name, true);
+    return quiz;
+  } },
   questionSet: { count: async () => 4, findMany: async () => quiz.questionSets.map((set) => ({ id: set.questionSetId, title: set.title })) },
   publicMockSession: {
     findFirst: async ({ where }) => hydrated(sessions.findLast((session) => matchesSession(session, where))),
@@ -219,6 +222,37 @@ test('students receive different stable permutations with sequential numbering a
   quiz.multipleAttempts = true;
   const retake = (await start()).body.session;
   assert.notDeepEqual(retake.questionsBySet, first.questionsBySet);
+});
+
+test('public English mocks start with comprehension, resume the same shuffle, and grade by question ID', async () => {
+  const english = quiz.questionSets[0];
+  english.title = 'Use of English';
+  for (const question of english.questions) question.originalQuestion = { topic: { name: 'Grammar' } };
+  for (const index of [4, 9]) english.questions[index].originalQuestion.topic.name = 'Comprehension';
+  english.questions[9].passage = '';
+  const original = structuredClone(english);
+  const prefix = [english.questions[4].id, english.questions[9].id];
+  const first = (await start()).body.session;
+  const delivered = first.questionsBySet[english.questionSetId];
+  assert.deepEqual(delivered.slice(0, 2).map((q) => q._id), prefix);
+  assert.notDeepEqual(delivered.slice(2).map((q) => q._id), english.questions.filter((q) => !prefix.includes(q.id)).map((q) => q.id));
+  assert.deepEqual((await start()).body.session.questionsBySet, first.questionsBySet);
+  assert.deepEqual(delivered.map((q) => q.order), english.questions.map((_, i) => i + 1));
+  assert(delivered.every((q) => !('correctAnswer' in q) && !('originalQuestion' in q)));
+  const other = (await start('other@example.com')).body.session.questionsBySet[english.questionSetId];
+  assert.deepEqual(other.slice(0, 2), delivered.slice(0, 2));
+  assert.notDeepEqual(other.slice(2), delivered.slice(2));
+  const answers = Object.values(first.questionsBySet).flat().map((q) => ({ questionId: q._id, answer: 'Right' }));
+  const result = await submit(first.id, answers);
+  assert.equal(result.body.attempt.percentage, 100);
+  assert.deepEqual(result.body.review.map((q) => q.questionId), answers.map((answer) => answer.questionId));
+  assert.deepEqual(english, original);
+
+  const legacy = await call(legacyRouter, 'get', '/:quizId/question-set/:order', undefined, { quizId: quiz.id, order: '1' });
+  const legacyQuestions = legacy.body.questionSet.questions;
+  assert.deepEqual(legacyQuestions.slice(0, 2).map((q) => q._id), prefix);
+  assert.deepEqual(legacyQuestions.map((q) => q.order), english.questions.map((_, i) => i + 1));
+  assert.deepEqual((await call(legacyRouter, 'get', '/:quizId/question-set/:order', undefined, { quizId: quiz.id, order: '1' })).body, legacy.body);
 });
 
 test('question permutations depend on the attempt and do not mutate or drop any questions', () => {

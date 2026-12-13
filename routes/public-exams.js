@@ -7,10 +7,11 @@ const { publicMockTransaction, isPublicMockBusyError } = require('../utils/publi
 const { assertPublicMockRetakeAllowed, assertPublicMockDevice, publicMockSubjects } = require('../utils/public-mock');
 const { ensurePublicMockDevice, requirePublicMockDevice } = require('../utils/public-mock-device');
 const { multiSubjectScores } = require('../utils/exam-scores');
+const { mockQuestionInclude } = require('../utils/mock-question-order');
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-const quizInclude = { questionSets: { orderBy: { orderNum: 'asc' }, include: { questions: { orderBy: { orderNum: 'asc' } } } } };
+const quizInclude = { questionSets: { orderBy: { orderNum: 'asc' }, include: { questions: { orderBy: { orderNum: 'asc' }, include: mockQuestionInclude } } } };
 
 function sendError(res, error) {
   console.error('Public exam error:', error);

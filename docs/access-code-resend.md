@@ -29,3 +29,17 @@ Student portal regression tests: `node --test test/access-code-resend.test.mjs`.
 They cover normalization, delivery content, duplicate requests, cooldown, SMTP
 failure/retry, modal interactions, and public proxy validation. Email tests stub
 SMTP and do not send real messages.
+
+## Production delivery failures
+
+In the active hosting account, open `Bjot → bjot-backend → Logs`. A Gmail
+`EAUTH` error with SMTP response `535 5.7.8` means the configured sender login
+was rejected. Update `SMTP_USER` to the full sender address and `SMTP_PASS` to
+a valid Gmail app password (or configure another provider), then redeploy the
+backend so the new environment variables take effect. Enter credentials in the
+hosting secret store; do not put them in source control or chat.
+
+The older `Olisaemeka's projects` account and `bjot-backend-nine.vercel.app`
+alias are separate from the current `Bjot` account's
+`bjot-backend.vercel.app` deployment. Check logs and configuration in the account
+that owns the deployment serving `www.bjotofficial.com`.

@@ -1,5 +1,5 @@
 const { sessionSubjects } = require('./mock-subjects');
-const { orderedQuestions } = require('./question-order');
+const { orderedMockQuestions } = require('./mock-question-order');
 
 async function assertPublicMockRetakeAllowed(db, quiz, email, deviceHash) {
   if (quiz.multipleAttempts) return;
@@ -23,7 +23,7 @@ function assertPublicMockDevice(session, deviceHash) {
 
 function publicMockSubjects(session) {
   return sessionSubjects(session).map((set) => ({ ...set,
-    questions: orderedQuestions(set.questions, session.id),
+    questions: orderedMockQuestions(set, session.id),
   }));
 }
 

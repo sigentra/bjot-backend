@@ -17,6 +17,8 @@ The exam detail page's Edit Exam action opens the same settings and topic builde
 
 Subject choices are locked after the attempt starts. Permitted retakes may select a different combination, and each assigned submission saves its own subject order. Public rankings retain the existing first-completed-score rule.
 
+Assigned and public English mocks show comprehension-topic questions first in their saved snapshot order. All remaining questions keep their stable shuffle for each student and attempt; other subjects stay fully shuffled. Topic names containing “comprehension” are recognized without regard to case. English passage questions whose original source or topic is missing also lead the paper. Source topic names are used only for ordering and are not sent to students. This change needs only a backend deployment, with no database migration or portal update.
+
 Assigned mock submissions save a subject's answers using bulk writes inside one
 transaction. The transaction holds a shared paper lock and an exclusive lock on
 that student's assignment: different students can submit concurrently, while

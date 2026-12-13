@@ -5,6 +5,7 @@ const { publicMockTransaction, isPublicMockBusyError } = require('../utils/publi
 const { assertPublicMockRetakeAllowed, publicMockSubjects } = require('../utils/public-mock');
 const { ensurePublicMockDevice, requirePublicMockDevice } = require('../utils/public-mock-device');
 const { isEnglishSubject, selectedSubjects, matchesSubjects } = require('../utils/mock-subjects');
+const { mockQuestionInclude, orderedMockQuestions } = require('../utils/mock-question-order');
 const {
   AUTO_GRADED_TYPES,
   publicQuestion,
@@ -17,7 +18,7 @@ const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const include = {
   questionSets: {
     orderBy: { orderNum: "asc" },
-    include: { questions: { orderBy: { orderNum: "asc" } } },
+    include: { questions: { orderBy: { orderNum: "asc" }, include: mockQuestionInclude } },
   },
 };
 const fail = (res, error) => {
@@ -250,7 +251,7 @@ router.get("/:quizId/question-set/:order", async (req, res) => {
         title: set.title,
         order: set.orderNum,
         totalPoints: set.totalPoints,
-        questions: set.questions.map(publicQuestion),
+        questions: orderedMockQuestions(set, quiz.id).map((question, index) => ({ ...publicQuestion(question), order: index + 1 })),
       },
     });
   } catch (error) {
