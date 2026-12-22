@@ -2,7 +2,7 @@ const express = require('express');
 const prisma = require('../utils/database');
 const { verifyQuizTaker } = require('../middleware/auth');
 const { publicQuestion, gradeQuestions } = require('../utils/public-exam');
-const { GAME_IDS, TIME_ATTACK_SECONDS, weeklyWindow, scoreAnswer, buildLeaderboard } = require('../utils/games');
+const { GAME_IDS, TIME_ATTACK_SECONDS, SCHOLARS_WAGER_GOAL, weeklyWindow, scoreAnswer, buildLeaderboard } = require('../utils/games');
 const { orderedQuestions } = require('../utils/question-order');
 const { isDatabaseUnavailable } = require('../utils/service-errors');
 const router = express.Router();
@@ -86,8 +86,12 @@ async function withSession(req, action) {
   return prisma.$transaction(async db => {
     const rows = await db.$queryRaw`SELECT id FROM game_sessions WHERE id = ${req.params.id}::uuid AND user_id = ${req.quizTaker.id}::uuid FOR UPDATE`;
     if (!rows.length) fail(404, 'Game session not found');
-    const session = await db.gameSession.findUnique({ where: { id: req.params.id } });
+    let session = await db.gameSession.findUnique({ where: { id: req.params.id } });
     if (!GAME_IDS.includes(session.gameType)) fail(404, 'Game session not found');
+    if (session.gameType === 'scholars-wager' && session.status === 'active' && session.goalScore !== SCHOLARS_WAGER_GOAL) {
+      session = await db.gameSession.update({ where: { id: session.id }, data: { goalScore: SCHOLARS_WAGER_GOAL } });
+      if (session.currentScore >= SCHOLARS_WAGER_GOAL) session = await finish(db, session, 'won');
+    }
     return action(db, session);
   }, { maxWait: 10_000, timeout: 20_000 });
 }
@@ -120,7 +124,8 @@ router.post('/start', handle(async (req, res) => {
     }
     if (!session) session = await db.gameSession.create({ data: {
       userId: req.quizTaker.id, gameType, questionSetId, subject: subject.title,
-      currentScore: gameType === 'scholars-wager' ? 100 : 0, goalScore: 1000,
+      currentScore: gameType === 'scholars-wager' ? 100 : 0,
+      ...(gameType === 'scholars-wager' ? { goalScore: SCHOLARS_WAGER_GOAL } : {}),
     } });
     return { session: { id: session.id }, resumed };
   }, { maxWait: 10_000, timeout: 20_000 });

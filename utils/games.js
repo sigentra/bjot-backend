@@ -1,5 +1,7 @@
 const GAME_IDS = ['time-attack', 'sudden-death', 'scholars-wager'];
-const TIME_ATTACK_SECONDS = 30;
+const TIME_ATTACK_SECONDS = 60;
+const SCHOLARS_WAGER_GOAL = 500;
+const MAX_WAGER = 15;
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
 const LAGOS_OFFSET_MS = 60 * 60 * 1000;
 
@@ -12,8 +14,8 @@ function weeklyWindow(now = new Date()) {
 }
 
 function scoreAnswer(session, correct, wager) {
-  if (session.gameType === 'scholars-wager' && (!Number.isInteger(wager) || wager < 1 || wager > session.currentScore)) {
-    throw Object.assign(new Error('Wager must be a whole number between 1 and your current score'), { status: 400 });
+  if (session.gameType === 'scholars-wager' && (!Number.isInteger(wager) || wager < 1 || wager > MAX_WAGER || wager > session.currentScore)) {
+    throw Object.assign(new Error(`Wager must be a whole number between 1 and ${MAX_WAGER} and cannot exceed your current score`), { status: 400 });
   }
   const change = session.gameType === 'scholars-wager' ? (correct ? wager : -wager) : (correct ? 10 : 0);
   const currentScore = session.currentScore + change;
@@ -21,40 +23,52 @@ function scoreAnswer(session, correct, wager) {
   if (session.gameType === 'sudden-death' && !correct) status = 'lost';
   if (session.gameType === 'scholars-wager') {
     if (currentScore <= 0) status = 'lost';
-    else if (currentScore >= session.goalScore) status = 'won';
+    else if (currentScore >= SCHOLARS_WAGER_GOAL) status = 'won';
   }
   return { currentScore, status, change };
 }
 
 function buildLeaderboard(sessions, limit = 25, now = new Date(), viewerId = null) {
   const week = weeklyWindow(now);
-  const best = new Map();
+  const totals = new Map();
   for (const session of sessions) {
-    if (!GAME_IDS.includes(session.gameType) || session.status === 'active' || session.status === 'quit' ||
+    if (!GAME_IDS.includes(session.gameType) || !['won', 'lost', 'completed'].includes(session.status) ||
         !session.completedAt || session.completedAt < week.start || session.completedAt >= week.end || !session.questionsAnswered) continue;
     const key = `${session.userId}:${session.gameType}`;
-    const previous = best.get(key);
-    if (!previous || session.currentScore > previous.currentScore ||
-        (session.currentScore === previous.currentScore && session.completedAt < previous.completedAt)) best.set(key, session);
+    let total = totals.get(key);
+    if (!total) {
+      total = { userId: session.userId, gameType: session.gameType,
+        displayName: session.user.name?.trim() || 'BJOT Scholar', department: session.user.department || null,
+        score: 0, attempts: 0, correctAnswers: 0, questionsAnswered: 0, duration: 0, achievedAt: '' };
+      totals.set(key, total);
+    }
+    total.score += session.currentScore;
+    total.attempts++;
+    total.questionsAnswered += session.questionsAnswered;
+    total.correctAnswers = total.correctAnswers !== null && Number.isInteger(session.correctAnswers)
+      ? total.correctAnswers + session.correctAnswers : null;
+    total.duration = total.duration !== null && session.duration != null ? total.duration + session.duration : null;
+    const completedAt = session.completedAt.toISOString();
+    if (completedAt > total.achievedAt) total.achievedAt = completedAt;
   }
   const games = Object.fromEntries(GAME_IDS.map(id => [id, []]));
   const overallByUser = new Map();
-  for (const session of best.values()) {
-    const displayName = session.user.name?.trim() || 'BJOT Scholar';
-    games[session.gameType].push({ userId: session.userId, displayName, department: session.user.department || null,
-      score: session.currentScore, achievedAt: session.completedAt.toISOString(),
-      correctAnswers: session.correctAnswers ?? null, questionsAnswered: session.questionsAnswered,
-      accuracy: Number.isInteger(session.correctAnswers) ? Math.round(session.correctAnswers / session.questionsAnswered * 1000) / 10 : null,
-      averageSeconds: session.duration != null ? Math.round(session.duration / session.questionsAnswered * 10) / 10 : null });
-    let entry = overallByUser.get(session.userId);
+  for (const total of totals.values()) {
+    const { gameType, duration, ...player } = total;
+    games[gameType].push({ ...player,
+      accuracy: total.correctAnswers !== null ? Math.round(total.correctAnswers / total.questionsAnswered * 1000) / 10 : null,
+      averageSeconds: duration !== null ? Math.round(duration / total.questionsAnswered * 10) / 10 : null });
+    let entry = overallByUser.get(total.userId);
     if (!entry) {
-      entry = { userId: session.userId, displayName, department: session.user.department || null, totalScore: 0, gamesPlayed: 0, breakdown: Object.fromEntries(GAME_IDS.map(id => [id, 0])), achievedAt: '' };
-      overallByUser.set(session.userId, entry);
+      entry = { userId: total.userId, displayName: total.displayName, department: total.department,
+        totalScore: 0, attempts: 0, gamesPlayed: 0, breakdown: Object.fromEntries(GAME_IDS.map(id => [id, 0])), achievedAt: '' };
+      overallByUser.set(total.userId, entry);
     }
-    entry.breakdown[session.gameType] = session.currentScore;
-    entry.totalScore += session.currentScore;
+    entry.breakdown[gameType] = total.score;
+    entry.totalScore += total.score;
+    entry.attempts += total.attempts;
     entry.gamesPlayed++;
-    entry.achievedAt = [entry.achievedAt, session.completedAt.toISOString()].sort().at(-1);
+    if (total.achievedAt > entry.achievedAt) entry.achievedAt = total.achievedAt;
   }
   const rank = (entries, score) => entries.sort((a, b) => b[score] - a[score] || a.achievedAt.localeCompare(b.achievedAt) || a.userId.localeCompare(b.userId))
     .map((entry, index) => ({ ...entry, rank: index + 1 }));
@@ -67,4 +81,4 @@ function buildLeaderboard(sessions, limit = 25, now = new Date(), viewerId = nul
   return { games, overall: overall.slice(0, limit), totalPlayers, viewer, week: { startsAt: week.start.toISOString(), endsAt: week.end.toISOString(), timeZone: week.timeZone }, generatedAt: now.toISOString() };
 }
 
-module.exports = { GAME_IDS, TIME_ATTACK_SECONDS, weeklyWindow, scoreAnswer, buildLeaderboard };
+module.exports = { GAME_IDS, TIME_ATTACK_SECONDS, SCHOLARS_WAGER_GOAL, MAX_WAGER, weeklyWindow, scoreAnswer, buildLeaderboard };

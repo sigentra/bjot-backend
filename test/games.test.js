@@ -16,12 +16,16 @@ test('each game applies its scoring and terminal conditions', () => {
   assert.deepEqual(scoreAnswer({ gameType: 'time-attack', currentScore: 20 }, true), { currentScore: 30, status: 'active', change: 10 });
   assert.equal(scoreAnswer({ gameType: 'sudden-death', currentScore: 20 }, false).status, 'lost');
   assert.equal(scoreAnswer({ gameType: 'sudden-death', currentScore: 20 }, true).currentScore, 30);
-  assert.deepEqual(scoreAnswer({ gameType: 'scholars-wager', currentScore: 100, goalScore: 1000 }, false, 100), { currentScore: 0, status: 'lost', change: -100 });
-  assert.equal(scoreAnswer({ gameType: 'scholars-wager', currentScore: 600, goalScore: 1000 }, true, 400).status, 'won');
-  for (const wager of [-1, 0, 101, 1.5, NaN, '10', undefined]) assert.throws(() => scoreAnswer({ gameType: 'scholars-wager', currentScore: 100 }, true, wager), /whole number/);
+  assert.deepEqual(scoreAnswer({ gameType: 'scholars-wager', currentScore: 15 }, false, 15), { currentScore: 0, status: 'lost', change: -15 });
+  assert.equal(scoreAnswer({ gameType: 'scholars-wager', currentScore: 485, goalScore: 1000 }, true, 15).status, 'won');
+  assert.equal(scoreAnswer({ gameType: 'scholars-wager', currentScore: 484 }, true, 15).status, 'active');
+  assert.equal(scoreAnswer({ gameType: 'scholars-wager', currentScore: 490 }, true, 15).status, 'won');
+  for (const wager of [-1, 0, 16, 100, 101, 1.5, NaN, '10', undefined]) assert.throws(() => scoreAnswer({ gameType: 'scholars-wager', currentScore: 100 }, true, wager), /whole number/);
+  assert.throws(() => scoreAnswer({ gameType: 'scholars-wager', currentScore: 5 }, true, 6), /current score/);
+  assert.equal(scoreAnswer({ gameType: 'scholars-wager', currentScore: 5 }, true, 5).currentScore, 10);
 });
 
-test('leaderboard uses best per player per game, sums before limiting, and excludes other weeks/quit/empty rounds', () => {
+test('leaderboard sums every completed attempt before limiting and excludes other weeks/quit/empty rounds', () => {
   const at = new Date('2026-09-29T10:00:00Z');
   const round = (userId, gameType, currentScore, extra = {}) => ({ userId, gameType, currentScore, user: { name: userId }, status: 'completed', completedAt: at, questionsAnswered: 2, ...extra });
   const rows = [round('A', 'time-attack', 20), round('A', 'time-attack', 30), round('B', 'time-attack', 30, { completedAt: new Date(at - 1) }),
@@ -30,11 +34,14 @@ test('leaderboard uses best per player per game, sums before limiting, and exclu
     round('E', 'time-attack', 1000, { completedAt: weeklyWindow(at).end }), round('F', 'scholars-wager', 100, { questionsAnswered: 0 }),
     round('G', 'sudden-death', 1000, { status: 'active' })];
   const board = buildLeaderboard(rows, 1, at);
-  assert.equal(board.games['time-attack'][0].userId, 'B');
+  assert.equal(board.games['time-attack'][0].userId, 'A');
+  assert.equal(board.games['time-attack'][0].score, 50);
+  assert.equal(board.games['time-attack'][0].attempts, 2);
   assert.equal(board.overall[0].userId, 'A');
-  assert.equal(board.overall[0].totalScore, 80);
+  assert.equal(board.overall[0].totalScore, 100);
+  assert.equal(board.overall[0].attempts, 3);
   assert.equal(board.overall[0].gamesPlayed, 2);
-  assert.deepEqual(board.overall[0].breakdown, { 'time-attack': 30, 'sudden-death': 50, 'scholars-wager': 0 });
+  assert.deepEqual(board.overall[0].breakdown, { 'time-attack': 50, 'sudden-death': 50, 'scholars-wager': 0 });
   assert.equal(buildLeaderboard(rows, 25, weeklyWindow(at).end).overall.length, 1);
 });
 
@@ -47,7 +54,7 @@ const pool = [0, 1].map(index => ({ id: index ? '55555555-5555-4555-8555-5555555
   question: 'What is 2 + 2?', type: 'multiple-choice', options: ['3', '4'], correctAnswer: 'B', points: 1, orderNum: index }));
 function reset(gameType = 'time-attack') {
   session = { id: sessionId, userId, questionSetId: subjectId, gameType, currentScore: gameType === 'scholars-wager' ? 100 : 0,
-    goalScore: 1000, status: 'active', startedAt: new Date(), questionsAnswered: 0, correctAnswers: 0, completedAt: null };
+    goalScore: 500, status: 'active', startedAt: new Date(), questionsAnswered: 0, correctAnswers: 0, completedAt: null };
   session.timerStartedAt = session.startedAt;
   session.questionOrder = pool.map(question => question.id);
   used = []; histories = []; nextCalls = 0;
@@ -58,6 +65,8 @@ const db = {
   gameSession: {
     findUnique: async () => ({ ...session }),
     findFirst: async () => ({ ...session }),
+    findMany: async () => [],
+    create: async ({ data }) => { session = { ...session, ...data }; return session; },
     update: async ({ data }) => { for (const [key, value] of Object.entries(data)) session[key] = value?.increment !== undefined ? session[key] + value.increment : value; return { ...session }; },
   },
   question: { findMany: async ({ where, select }) => {
@@ -79,7 +88,7 @@ require.cache[databasePath] = { id: databasePath, filename: databasePath, loaded
 const router = require('../routes/games');
 async function call(method, path, body, id = userId, query = {}) {
   const route = router.stack.find(layer => layer.route?.path === path && layer.route.methods[method]);
-  const res = { statusCode: 200, status(value) { this.statusCode = value; return this; }, json(value) { this.body = value; return this; } };
+  const res = { statusCode: 200, status(value) { this.statusCode = value; return this; }, set() { return this; }, json(value) { this.body = value; return this; } };
   await route.route.stack.at(-1).handle({ params: { id: sessionId }, body, quizTaker: { id, accountType: 'premium' }, query }, res);
   return res;
 }
@@ -116,11 +125,11 @@ test('answers are graded on the server, reject duplicates, and complete when que
 });
 
 test('late answers finalize at the deadline without awarding points', async () => {
-  reset(); session.timerStartedAt = new Date(Date.now() - 31000);
+  reset(); session.timerStartedAt = new Date(Date.now() - 61000);
   const response = await call('post', '/sessions/:id/answer', { questionId, answer: '4' });
   assert.equal(response.body.session.status, 'completed');
   assert.equal(session.currentScore, 0);
-  assert.equal(session.completedAt.getTime(), session.timerStartedAt.getTime() + 30000);
+  assert.equal(session.completedAt.getTime(), session.timerStartedAt.getTime() + 60000);
   assert.equal(nextCalls, 0);
   assert.equal(histories.length, 0);
 });
@@ -138,7 +147,7 @@ test('question order is shuffled per round, persisted across refreshes, and neve
   assert.equal(JSON.stringify(response.body).includes('correctAnswer"'), false);
 });
 
-test('initial loading costs no time and ready starts a single 30-second clock across retries', async () => {
+test('initial loading costs no time and ready starts a single 60-second clock across retries', async () => {
   reset(); session.timerStartedAt = null; session.startedAt = new Date(Date.now() - 600000);
   const loaded = await call('get', '/sessions/:id', undefined, userId, { prepare: 'true' });
   assert.equal(loaded.body.session.expiresAt, null);
@@ -146,8 +155,8 @@ test('initial loading costs no time and ready starts a single 30-second clock ac
   assert.equal((await call('post', '/sessions/:id/answer', { questionId, answer: '4' })).statusCode, 409);
   const ready = await call('post', '/sessions/:id/ready', {});
   const started = session.timerStartedAt.getTime();
-  assert.equal(new Date(ready.body.session.expiresAt).getTime() - started, 30000);
-  assert.equal((await call('post', '/sessions/:id/ready', {})).body.session.expiresAt.getTime(), started + 30000);
+  assert.equal(new Date(ready.body.session.expiresAt).getTime() - started, 60000);
+  assert.equal((await call('post', '/sessions/:id/ready', {})).body.session.expiresAt.getTime(), started + 60000);
   assert.equal(session.timerStartedAt.getTime(), started);
   const answer = await call('post', '/sessions/:id/answer', { questionId, answer: '4' });
   assert.equal(answer.body.session.currentScore, 10);
@@ -156,7 +165,7 @@ test('initial loading costs no time and ready starts a single 30-second clock ac
 test('older portals without a ready acknowledgement can still load and answer during rollout', async () => {
   reset(); session.timerStartedAt = null;
   const loaded = await call('get', '/sessions/:id');
-  assert.equal(new Date(loaded.body.session.expiresAt).getTime() - session.timerStartedAt.getTime(), 30000);
+  assert.equal(new Date(loaded.body.session.expiresAt).getTime() - session.timerStartedAt.getTime(), 60000);
   assert.equal((await call('post', '/sessions/:id/answer', { questionId, answer: '4' })).statusCode, 200);
 });
 
@@ -173,10 +182,10 @@ test('sudden death stops on an incorrect answer and wager rejects invalid bets w
   assert.equal(lost.body.session.status, 'lost');
   assert.equal(lost.body.session.question, null);
   reset('scholars-wager');
-  const bad = await call('post', '/sessions/:id/answer', { questionId, answer: '4', wager: 101 });
+  const bad = await call('post', '/sessions/:id/answer', { questionId, answer: '4', wager: 16 });
   assert.equal(bad.statusCode, 400); assert.equal(used.length, 0);
-  const good = await call('post', '/sessions/:id/answer', { questionId, answer: '4', wager: 50 });
-  assert.equal(good.body.session.currentScore, 150);
+  const good = await call('post', '/sessions/:id/answer', { questionId, answer: '4', wager: 15 });
+  assert.equal(good.body.session.currentScore, 115);
 });
 
 test('invalid options are rejected, quit is terminal, and starting resumes active rounds', async () => {
@@ -191,7 +200,7 @@ test('invalid options are rejected, quit is terminal, and starting resumes activ
   assert.equal(histories.length, 0);
 });
 
-test('leaderboard includes the viewer outside the display limit and metrics from the best round', () => {
+test('leaderboard includes the viewer outside the display limit and their weekly metrics', () => {
   const now = new Date('2026-09-29T12:00:00Z');
   const rows = Array.from({ length: 14 }, (_, i) => ({
     userId: `player-${i}`, gameType: 'sudden-death', currentScore: 140 - i * 10,
@@ -212,4 +221,74 @@ test('leaderboard includes the viewer outside the display limit and metrics from
   assert.equal(unranked.viewer.overall, null);
   assert.equal(unranked.viewer.games['time-attack'], null);
   assert.equal(unranked.totalPlayers.overall, 0);
+});
+
+test('Time Attack accepts answers after 30 seconds and stops at exactly 60 seconds', async () => {
+  reset(); session.timerStartedAt = new Date(Date.now() - 59000);
+  const accepted = await call('post', '/sessions/:id/answer', { questionId, answer: '4' });
+  assert.equal(accepted.body.session.status, 'active');
+  assert.equal(accepted.body.session.currentScore, 10);
+  reset(); session.timerStartedAt = new Date(Date.now() - 60000);
+  const ended = await call('post', '/sessions/:id/answer', { questionId, answer: '4' });
+  assert.equal(ended.body.session.status, 'completed');
+  assert.equal(histories.length, 0);
+  assert.equal(session.duration, 60);
+});
+
+test('new and resumed wager rounds use a 500-point goal', async (t) => {
+  reset('scholars-wager');
+  t.mock.method(db.gameSession, 'findFirst', async () => null);
+  const create = t.mock.method(db.gameSession, 'create', async ({ data }) => { session = { ...session, ...data }; return session; });
+  assert.equal((await call('post', '/start', { gameType: 'scholars-wager', questionSetId: subjectId })).statusCode, 201);
+  assert.equal(create.mock.calls[0].arguments[0].data.goalScore, 500);
+  session.goalScore = 1000;
+  const resumed = await call('get', '/sessions/:id');
+  assert.equal(resumed.body.session.goalScore, 500);
+  session.goalScore = 1000; session.currentScore = 500;
+  const won = await call('get', '/sessions/:id');
+  assert.equal(won.body.session.status, 'won');
+  assert.equal(won.body.session.question, null);
+});
+
+test('a wager round ends as soon as its score reaches 500', async () => {
+  reset('scholars-wager'); session.currentScore = 485;
+  const won = await call('post', '/sessions/:id/answer', { questionId, answer: '4', wager: 15 });
+  assert.equal(won.body.session.currentScore, 500);
+  assert.equal(won.body.session.status, 'won');
+  assert.equal(histories[0].wager, 15);
+  assert.equal(won.body.session.question, null);
+});
+
+test('leaderboard combines accuracy and timing across attempts and breaks ties by the total achievement time', () => {
+  const now = new Date('2026-09-29T12:00:00Z');
+  const round = (extra) => ({ userId: 'A', user: { name: 'A' }, gameType: 'time-attack', status: 'completed',
+    completedAt: now, currentScore: 20, questionsAnswered: 2, correctAnswers: 2, duration: 4, ...extra });
+  const rows = [round({}), round({ currentScore: 10, questionsAnswered: 3, correctAnswers: 1, duration: 12 }),
+    round({ userId: 'B', user: { name: 'B' }, currentScore: 30, completedAt: new Date(now - 1) }),
+    round({ userId: 'C', user: { name: 'C' }, currentScore: 0, status: 'lost' })];
+  const board = buildLeaderboard(rows, 1, now, 'A');
+  assert.equal(board.games['time-attack'][0].userId, 'B');
+  assert.equal(board.viewer.games['time-attack'].rank, 2);
+  assert.equal(board.viewer.games['time-attack'].attempts, 2);
+  assert.equal(board.viewer.games['time-attack'].correctAnswers, 3);
+  assert.equal(board.viewer.games['time-attack'].questionsAnswered, 5);
+  assert.equal(board.viewer.games['time-attack'].accuracy, 60);
+  assert.equal(board.viewer.games['time-attack'].averageSeconds, 3.2);
+  assert.equal(board.totalPlayers.overall, 3);
+  assert.deepEqual(buildLeaderboard([...rows].reverse(), 1, now, 'A'), board);
+});
+
+test('leaderboard reads every eligible attempt and expires abandoned rounds after 60 seconds', async (t) => {
+  const expires = t.mock.method(db, '$executeRaw', async () => 0);
+  const completedAt = new Date();
+  const attempts = [10, 20].map(currentScore => ({ userId, user: { name: 'Scholar' }, gameType: 'time-attack',
+    currentScore, completedAt, status: 'completed', questionsAnswered: 2, correctAnswers: 1, duration: 60 }));
+  const read = t.mock.method(db.gameSession, 'findMany', async () => attempts);
+  const response = await call('get', '/leaderboard', undefined, userId, { limit: '1' });
+  assert.equal(response.statusCode, 200);
+  assert.equal(response.body.viewer.overall.totalScore, 30);
+  assert.equal(response.body.viewer.overall.attempts, 2);
+  assert.equal(read.mock.calls[0].arguments[0].take, undefined);
+  assert.deepEqual(read.mock.calls[0].arguments[0].where.status.in, ['won', 'lost', 'completed']);
+  assert.deepEqual(expires.mock.calls[0].arguments.slice(1), [60, 60, 60]);
 });
