@@ -2,8 +2,8 @@ const express = require('express');
 const prisma = require('../utils/database');
 const { verifyQuizTaker } = require('../middleware/auth');
 const { publicQuestion, gradeQuestions } = require('../utils/public-exam');
-const { GAME_IDS, TIME_ATTACK_SECONDS, SCHOLARS_WAGER_GOAL, weeklyWindow, scoreAnswer, buildLeaderboard } = require('../utils/games');
-const { orderedQuestions } = require('../utils/question-order');
+const { GAME_IDS, TIME_ATTACK_SECONDS, SCHOLARS_WAGER_GOAL, scoreAnswer, readWeeklyGameTotals, buildLeaderboard } = require('../utils/games');
+const { sessionSelect, questionQueue, advanceQueue } = require('../utils/game-questions');
 const { isDatabaseUnavailable } = require('../utils/service-errors');
 const router = express.Router();
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -22,27 +22,6 @@ function lagosDayStart(now = new Date()) {
 
 router.use(verifyQuizTaker);
 
-async function questionQueue(db, session) {
-  if (!session.questionOrder?.length) {
-    const available = await db.question.findMany({
-      where: { ...eligible, questionSetId: session.questionSetId, gameUsedQuestions: { none: { gameSessionId: session.id } } },
-      select: { id: true },
-    });
-    session.questionOrder = orderedQuestions(available, session.id).map(question => question.id);
-    await db.gameSession.update({ where: { id: session.id }, data: { questionOrder: session.questionOrder } });
-  }
-  // Read a small batch by primary key rather than rescan the subject after each
-  // answer. Persist the shuffled order so every server and refresh agrees.
-  const questions = [];
-  for (let offset = 0; offset < session.questionOrder.length && questions.length < 6; offset += 6) {
-    const ids = session.questionOrder.slice(offset, offset + 6);
-    const available = await db.question.findMany({ where: { ...eligible, id: { in: ids }, questionSetId: session.questionSetId } });
-    const byId = new Map(available.map(question => [question.id, question]));
-    questions.push(...ids.map(id => byId.get(id)).filter(Boolean));
-  }
-  return questions.slice(0, 6);
-}
-
 function expiresAt(session) {
   return session.gameType === 'time-attack' && session.timerStartedAt
     ? new Date(session.timerStartedAt.getTime() + TIME_ATTACK_SECONDS * 1000) : null;
@@ -60,7 +39,7 @@ async function finishExpired() {
 async function finish(db, session, status, at = new Date()) {
   return db.gameSession.update({ where: { id: session.id }, data: {
     status, completedAt: at, duration: Math.max(0, Math.floor((at - (session.timerStartedAt || session.startedAt)) / 1000)),
-  } });
+  }, select: sessionSelect });
 }
 
 async function payload(db, original, preparedQuestions) {
@@ -86,10 +65,10 @@ async function withSession(req, action) {
   return prisma.$transaction(async db => {
     const rows = await db.$queryRaw`SELECT id FROM game_sessions WHERE id = ${req.params.id}::uuid AND user_id = ${req.quizTaker.id}::uuid FOR UPDATE`;
     if (!rows.length) fail(404, 'Game session not found');
-    let session = await db.gameSession.findUnique({ where: { id: req.params.id } });
+    let session = await db.gameSession.findUnique({ where: { id: req.params.id }, select: sessionSelect });
     if (!GAME_IDS.includes(session.gameType)) fail(404, 'Game session not found');
     if (session.gameType === 'scholars-wager' && session.status === 'active' && session.goalScore !== SCHOLARS_WAGER_GOAL) {
-      session = await db.gameSession.update({ where: { id: session.id }, data: { goalScore: SCHOLARS_WAGER_GOAL } });
+      session = await db.gameSession.update({ where: { id: session.id }, data: { goalScore: SCHOLARS_WAGER_GOAL }, select: sessionSelect });
       if (session.currentScore >= SCHOLARS_WAGER_GOAL) session = await finish(db, session, 'won');
     }
     return action(db, session);
@@ -108,25 +87,25 @@ router.post('/start', handle(async (req, res) => {
   const { gameType, questionSetId } = req.body || {};
   if (!GAME_IDS.includes(gameType) || !UUID.test(questionSetId || '')) fail(400, 'Choose a valid game and subject');
   if (req.quizTaker.accountType !== 'premium' && gameType !== 'scholars-wager') fail(403, 'Subscribe to the premium class to play this game');
-  const subject = await prisma.questionSet.findFirst({ where: { id: questionSetId, isActive: true, questions: { some: eligible } } });
+  const subject = await prisma.questionSet.findFirst({ where: { id: questionSetId, isActive: true, questions: { some: eligible } }, select: { id: true, title: true } });
   if (!subject) fail(404, 'This subject has no available multiple-choice questions');
   await finishExpired();
   const result = await prisma.$transaction(async db => {
     // Serialize starts for a player, including requests from multiple browser tabs.
     await db.$queryRaw`SELECT id FROM quiz_takers WHERE id = ${req.quizTaker.id}::uuid FOR UPDATE`;
-    let session = await db.gameSession.findFirst({ where: { userId: req.quizTaker.id, gameType, status: 'active' }, orderBy: { startedAt: 'desc' } });
+    let session = await db.gameSession.findFirst({ where: { userId: req.quizTaker.id, gameType, status: 'active' }, orderBy: { startedAt: 'desc' }, select: { id: true } });
     const resumed = !!session;
     if (!session && req.quizTaker.accountType !== 'premium' && gameType === 'scholars-wager') {
       const playedToday = await db.gameSession.findFirst({ where: {
         userId: req.quizTaker.id, gameType, startedAt: { gte: lagosDayStart() },
-      } });
+      }, select: { id: true } });
       if (playedToday) fail(403, 'Regular students can play Scholar’s Wager once per day. Subscribe to the premium class for more rounds.');
     }
     if (!session) session = await db.gameSession.create({ data: {
       userId: req.quizTaker.id, gameType, questionSetId, subject: subject.title,
       currentScore: gameType === 'scholars-wager' ? 100 : 0,
       ...(gameType === 'scholars-wager' ? { goalScore: SCHOLARS_WAGER_GOAL } : {}),
-    } });
+    }, select: { id: true } });
     return { session: { id: session.id }, resumed };
   }, { maxWait: 10_000, timeout: 20_000 });
   res.status(result.resumed ? 200 : 201).json(result);
@@ -140,7 +119,7 @@ router.get('/sessions/:id', handle(async (req, res) => {
     if (session.status === 'active' && session.gameType === 'time-attack' && !session.timerStartedAt && req.query.prepare !== 'true') {
       const questions = await questionQueue(db, session);
       if (!questions.length) return payload(db, session, []);
-      session = await db.gameSession.update({ where: { id: session.id }, data: { timerStartedAt: new Date() } });
+      session = await db.gameSession.update({ where: { id: session.id }, data: { timerStartedAt: new Date() }, select: sessionSelect });
       return payload(db, session, questions);
     }
     return payload(db, session);
@@ -156,7 +135,7 @@ router.post('/sessions/:id/ready', handle(async (req, res) => {
     if (session.status === 'active' && !session.timerStartedAt) {
       const questions = await questionQueue(db, session);
       if (!questions.length) return payload(db, session, []);
-      session = await db.gameSession.update({ where: { id: session.id }, data: { timerStartedAt: new Date() } });
+      session = await db.gameSession.update({ where: { id: session.id }, data: { timerStartedAt: new Date() }, select: sessionSelect });
       return payload(db, session, questions);
     }
     return payload(db, session);
@@ -177,18 +156,17 @@ router.post('/sessions/:id/answer', handle(async (req, res) => {
     if (typeof answer !== 'string' || answer.length > 500 || !publicQuestion(question).options.includes(answer)) fail(400, 'Choose one of the available answers');
     const correct = gradeQuestions([{ ...question, points: 1 }], [{ questionId, answer }]).score === 1;
     const scored = scoreAnswer(session, correct, wager);
-    await db.gameUsedQuestion.create({ data: { gameSessionId: session.id, questionId } });
+    await db.gameUsedQuestion.create({ data: { gameSessionId: session.id, questionId }, select: { id: true } });
     await db.gameHistory.create({ data: { gameSessionId: session.id, questionId, question: question.question,
       selectedAnswer: answer, correctAnswer: question.correctAnswer, wager: session.gameType === 'scholars-wager' ? wager : 0,
-      isCorrect: correct, pointsChange: scored.change } });
+      isCorrect: correct, pointsChange: scored.change }, select: { id: true } });
+    await advanceQueue(db, session.id, question.queuePosition);
     const updated = await db.gameSession.update({ where: { id: session.id }, data: {
       currentScore: scored.currentScore, status: scored.status,
-      questionOrder: session.questionOrder.slice(session.questionOrder.indexOf(questionId) + 1),
       questionsAnswered: { increment: 1 }, correctAnswers: { increment: correct ? 1 : 0 },
       ...(scored.status !== 'active' ? { completedAt: new Date(), duration: Math.floor((Date.now() - (session.timerStartedAt || session.startedAt).getTime()) / 1000) } : {}),
-    } });
-    const next = questions.length > 1 || !updated.questionOrder.length ? questions.slice(1) : undefined;
-    return { ...await payload(db, updated, next), feedback: { correct, pointsChange: scored.change } };
+    }, select: sessionSelect });
+    return { ...await payload(db, updated, questions.slice(1)), feedback: { correct, pointsChange: scored.change } };
   });
   res.json(result);
 }));
@@ -215,12 +193,7 @@ router.get('/leaderboard', handle(async (req, res) => {
   if (!Number.isInteger(limit) || limit < 1 || limit > 100) fail(400, 'Limit must be between 1 and 100');
   await finishExpired();
   const now = new Date();
-  const { start, end } = weeklyWindow(now);
-  const sessions = await prisma.gameSession.findMany({
-    where: { gameType: { in: GAME_IDS }, status: { in: ['won', 'lost', 'completed'] },
-      completedAt: { gte: start, lt: end }, questionsAnswered: { gt: 0 }, user: { isActive: true } },
-    select: { userId: true, gameType: true, currentScore: true, status: true, questionsAnswered: true, correctAnswers: true, duration: true, completedAt: true, user: { select: { name: true, department: true } } },
-  });
+  const sessions = await readWeeklyGameTotals(prisma, now);
   res.set('Cache-Control', 'no-store').json(buildLeaderboard(sessions, limit, now, req.quizTaker.id));
 }));
 

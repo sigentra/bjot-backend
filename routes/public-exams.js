@@ -8,6 +8,7 @@ const { assertPublicMockRetakeAllowed, assertPublicMockDevice, publicMockSubject
 const { ensurePublicMockDevice, requirePublicMockDevice } = require('../utils/public-mock-device');
 const { multiSubjectScores } = require('../utils/exam-scores');
 const { mockQuestionInclude } = require('../utils/mock-question-order');
+const { questionCount, catalogueWhere, catalogueSelect } = require('../utils/public-mock-catalogue');
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -25,7 +26,7 @@ function eligibleQuiz(quiz) {
     ? quiz.questionSets.length >= 4 && quiz.questionSets.filter((set) => isEnglishSubject(set.title)).length === 1
     : quiz.questionSets.length === 4;
   return quiz.viewResults && validPool && quiz.questionSets.every((set) =>
-    set.questions.length > 0 && set.questions.every((question) => AUTO_GRADED_TYPES.has(question.type)));
+    questionCount(set) > 0 && (!set.questions || set.questions.every((question) => AUTO_GRADED_TYPES.has(question.type))));
 }
 
 function publicResult(attempt) {
@@ -38,7 +39,10 @@ function mockScores(session, attempt) {
 }
 
 async function findOpenQuizzes() {
-  const quizzes = await prisma.quiz.findMany({ where: { isActive: true, isOpenQuiz: true, examType: 'multi-subject' }, include: quizInclude, orderBy: { createdAt: 'desc' } });
+  // Check eligibility and count questions in Postgres. The public catalogue
+  // needs subject metadata, never the contents of every open paper.
+  const quizzes = await prisma.quiz.findMany({ where: { ...catalogueWhere, examType: 'multi-subject' },
+    select: catalogueSelect, orderBy: { createdAt: 'desc' } });
   return quizzes.filter(eligibleQuiz);
 }
 
@@ -48,7 +52,7 @@ router.get('/question-sets', async (req, res) => {
     const ids = [...new Set(quizzes.flatMap((quiz) => quiz.questionSets.map((set) => set.questionSetId)))];
     const sets = await prisma.questionSet.findMany({ where: { id: { in: ids }, isActive: true }, select: { id: true, title: true } });
     const byId = new Map(sets.map((set) => [set.id, set]));
-    const setStats = new Map(quizzes.flatMap((quiz) => quiz.questionSets.map((set) => [set.questionSetId, { questionCount: set.questions.length, totalPoints: set.totalPoints }])));
+    const setStats = new Map(quizzes.flatMap((quiz) => quiz.questionSets.map((set) => [set.questionSetId, { questionCount: questionCount(set), totalPoints: set.totalPoints }])));
     const available = quizzes.filter((quiz) => quiz.questionSets.every((set) => byId.has(set.questionSetId)));
     ensurePublicMockDevice(req, res);
     res.json({ success: true, questionSets: ids.filter((id) => byId.has(id)).map((id) => ({ _id: id, title: byId.get(id).title, ...setStats.get(id) })),
@@ -59,7 +63,7 @@ router.get('/question-sets', async (req, res) => {
         studentSelectsSubjects: quiz.studentSelectsSubjects === true,
         compulsoryQuestionSetId: quiz.studentSelectsSubjects ? quiz.questionSets.find((set) => isEnglishSubject(set.title))?.questionSetId : undefined,
         questionSetIds: quiz.questionSets.map((set) => set.questionSetId),
-        questionCount: quiz.questionSets.reduce((sum, set) => sum + set.questions.length, 0),
+        questionCount: quiz.questionSets.reduce((sum, set) => sum + questionCount(set), 0),
         durationSeconds: quiz.durationHours * 3600 + quiz.durationMinutes * 60 + quiz.durationSeconds })) });
   } catch (error) { sendError(res, error); }
 });

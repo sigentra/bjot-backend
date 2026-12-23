@@ -1,19 +1,12 @@
 const express = require('express');
-const { randomInt } = require('node:crypto');
 const prisma = require('../utils/database');
 const { verifyQuizTaker } = require('../middleware/auth');
-const { AUTO_GRADED_TYPES, publicQuestion, gradeQuestions, reviewQuestions, validateAnswers } = require('../utils/public-exam');
+const { publicQuestion, gradeQuestions, reviewQuestions, validateAnswers } = require('../utils/public-exam');
 const { multiSubjectScores } = require('../utils/exam-scores');
+const { eligible, questionSelect, listCbtSubjects, selectCbtQuestions } = require('../utils/cbt-questions');
 
 const router = express.Router();
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-// Topic questions share the subject's questionSetId. Keep legacy questions usable
-// while excluding archived questions and questions from inactive topics.
-const eligible = {
-  isArchived: false,
-  type: { in: [...AUTO_GRADED_TYPES] },
-  OR: [{ topicId: null }, { topic: { isActive: true } }],
-};
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
 const handle = (fn) => async (req, res) => {
   try { await fn(req, res); } catch (error) {
@@ -29,30 +22,18 @@ const result = (submission) => ({
   id: submission.id, score: submission.score, totalPoints: submission.totalPoints,
   percentage: Number(submission.percentage), timeTaken: submission.timeTaken, submittedAt: submission.submittedAt,
 });
-function sample(questions, limit) {
-  const shuffled = [...questions];
-  for (let index = shuffled.length - 1; index > 0; index--) {
-    const other = randomInt(index + 1);
-    [shuffled[index], shuffled[other]] = [shuffled[other], shuffled[index]];
-  }
-  return shuffled.slice(0, limit);
-}
-
 router.use(verifyQuizTaker);
 
 router.get('/question-sets', handle(async (req, res) => {
-  const sets = await prisma.questionSet.findMany({ where: { isActive: true }, orderBy: { title: 'asc' },
-    include: { questions: { where: eligible, orderBy: [{ orderNum: 'asc' }, { id: 'asc' }], select: { points: true } } } });
-  const regular = req.quizTaker.accountType !== 'premium';
-  const questionSets = sets.filter((set) => set.questions.length).map((set) =>
-    summary({ ...set, questions: regular ? set.questions.slice(0, 10) : set.questions }));
+  const questionSets = await listCbtSubjects(prisma, req.quizTaker.accountType !== 'premium');
   res.json({ success: true, count: questionSets.length, questionSets, accountType: req.quizTaker.accountType });
 }));
 
 router.get('/question-set/:id/questions', handle(async (req, res) => {
   if (!UUID.test(req.params.id)) fail(400, 'Invalid subject');
   const set = await prisma.questionSet.findFirst({ where: { id: req.params.id, isActive: true },
-    include: { questions: { where: eligible, orderBy: [{ orderNum: 'asc' }, { id: 'asc' }] } } });
+    select: { id: true, title: true, questions: { where: eligible, select: questionSelect,
+      orderBy: [{ orderNum: 'asc' }, { id: 'asc' }], ...(req.quizTaker.accountType !== 'premium' ? { take: 10 } : {}) } } });
   if (!set || !set.questions.length) fail(404, 'This subject has no available questions');
   const questions = req.quizTaker.accountType === 'premium' ? set.questions : set.questions.slice(0, 10);
   res.json({ success: true, questionSet: { ...summary({ ...set, questions }), questions: questions.map(publicQuestion) } });
@@ -68,16 +49,15 @@ function start(singleSubject) {
       fail(400, singleSubject ? 'Please select a subject' : 'Please select exactly four different subjects');
     }
     const sets = await prisma.questionSet.findMany({ where: { id: { in: ids }, isActive: true },
-      include: { questions: { where: eligible } } });
+      select: { id: true, title: true } });
     if (sets.length !== count) fail(400, 'One or more selected subjects are unavailable');
-    const selected = ids.map((id) => sets.find((set) => set.id === id)).map((set) => {
-      if (!set.questions.length) fail(400, `${set.title} has no available questions`);
+    const selected = await Promise.all(ids.map((id) => sets.find((set) => set.id === id)).map(async (set) => {
       const regular = req.quizTaker.accountType !== 'premium';
       const limit = regular ? 10 : !singleSubject && set.title.toLowerCase().includes('english') ? 60 : 40;
-      return { ...set, questions: regular
-        ? [...set.questions].sort((a, b) => a.orderNum - b.orderNum || a.id.localeCompare(b.id)).slice(0, limit)
-        : sample(set.questions, limit) };
-    });
+      const questions = await selectCbtQuestions(prisma, set.id, limit, regular);
+      if (!questions.length) fail(400, `${set.title} has no available questions`);
+      return { ...set, questions };
+    }));
     // Persist the sampled IDs before returning questions. Unanswered questions
     // remain part of the denominator, and the client cannot choose its own paper.
     const session = await prisma.cbtSubmission.create({ data: {
@@ -109,7 +89,7 @@ function submit(singleSubject) {
       const rows = await db.$queryRaw`SELECT id FROM cbt_submissions WHERE id = ${sessionId}::uuid AND quiz_taker_id = ${req.quizTaker.id}::uuid FOR UPDATE`;
       if (!rows.length) fail(404, 'Exam session not found');
       const session = await db.cbtSubmission.findUnique({ where: { id: sessionId }, include: {
-        questionSets: { orderBy: { orderNum: 'asc' } }, answers: { include: { question: true } },
+        questionSets: { orderBy: { orderNum: 'asc' } }, answers: { include: { question: { select: questionSelect } } },
       } });
       if (session.questionSets.length !== (singleSubject ? 1 : 4)) fail(400, 'Incorrect exam type');
       if (session.submittedAt) return session;
@@ -135,7 +115,7 @@ function submit(singleSubject) {
       // count this attempt twice.
       return saved;
     });
-    const savedAnswers = await prisma.cbtAnswer.findMany({ where: { cbtSubmissionId: submission.id }, include: { question: true } });
+    const savedAnswers = await prisma.cbtAnswer.findMany({ where: { cbtSubmissionId: submission.id }, include: { question: { select: questionSelect } } });
     const available = savedAnswers.filter((row) => row.question);
     const subjectScores = submission.questionSets.map((set) => {
       const answers = savedAnswers.filter((row) => row.questionSetId === set.questionSetId);

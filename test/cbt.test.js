@@ -43,7 +43,23 @@ const database = {
     },
   },
   cbtAnswer: { findMany: async () => session.answers },
-  $queryRaw: async (_parts, id, owner) => session?.id === id && session?.quizTakerId === owner ? [{ id }] : [],
+  $queryRaw: async (parts, id, owner) => {
+    if (Array.isArray(parts)) return session?.id === id && session?.quizTakerId === owner ? [{ id }] : [];
+    queries.push(parts);
+    const eligible = (set) => set.questions.filter(q => !q.isArchived && q.topicActive !== false &&
+      ['multiple-choice', 'true-false', 'fill-in-the-blank', 'fill-in-the-blanks'].includes(q.type));
+    if (parts.sql.includes('CROSS JOIN LATERAL')) {
+      const regular = parts.values.at(-1);
+      return available.map(set => {
+        const questions = regular ? eligible(set).slice(0, 10) : eligible(set);
+        return { _id: set.id, title: set.title, questionCount: questions.length, totalPoints: questions.reduce((sum, q) => sum + q.points, 0) };
+      }).filter(set => set.questionCount);
+    }
+    const set = available.find(set => set.id === parts.values[0]);
+    const questions = eligible(set);
+    if (parts.sql.includes('random()')) questions.reverse();
+    return questions.slice(0, parts.values.at(-1));
+  },
   $transaction: async (fn) => fn(database),
 };
 const databasePath = require.resolve('../utils/database');
@@ -70,10 +86,10 @@ test('subject listing uses eligible topic questions instead of stale subject tot
   assert.equal(response.body.questionSets.length, 4);
   assert.equal(response.body.questionSets[0].questionCount, 75);
   assert.equal(response.body.questionSets[0].totalPoints, 150);
-  const filter = queries[0].include.questions.where;
-  assert.equal(filter.isArchived, false);
-  assert.deepEqual(filter.OR, [{ topicId: null }, { topic: { isActive: true } }]);
-  assert.equal(filter.type.in.includes('essay'), false);
+  assert.match(queries[0].sql, /count\(\*\)::int/);
+  assert.match(queries[0].sql, /NOT q.is_archived/);
+  assert.match(queries[0].sql, /q.topic_id IS NULL OR t.is_active/);
+  assert.equal(queries[0].values.includes('essay'), false);
 });
 
 test('multi-subject CBT loads a fixed 180-question paper across topics without answer keys', async () => {
@@ -180,4 +196,29 @@ test('rejects foreign questions, duplicate answers, other students, and wrong ex
   assert.equal((await call('post', '/submit-single-subject', { sessionId, answers: [] }, {}, uuid(9999))).statusCode, 404);
   assert.equal((await call('post', '/submit', { sessionId, answers: [] })).statusCode, 400);
   assert.equal(history.length, 0);
+});
+
+test('CBT transfers only selected paper questions and subject metadata', async () => {
+  await call('post', '/start-session', { questionSetIds: sets.map(set => set.id) });
+  assert.deepEqual(queries[0].select, { id: true, title: true });
+  const samples = queries.filter(query => query.sql);
+  assert.equal(samples.length, 4);
+  assert.deepEqual(samples.map(query => query.values.at(-1)), [60, 40, 40, 40]);
+  for (const query of samples) {
+    assert.match(query.sql, /ORDER BY random\(\)[\s\S]*LIMIT \?/);
+    assert.doesNotMatch(query.sql, /correct_answer|metadata|q\.\*/);
+  }
+});
+
+test('regular subject summaries count the first ten eligible questions only', async () => {
+  available = [{ ...sets[0], questions: [
+    { ...sets[0].questions[0], isArchived: true, points: 99 },
+    { ...sets[0].questions[1], topicActive: false, points: 99 },
+    { ...sets[0].questions[2], type: 'essay', points: 99 },
+    ...sets[0].questions.slice(3),
+  ] }];
+  const response = await call('get', '/question-sets', {}, {}, studentId, 'regular');
+  assert.equal(response.body.questionSets[0].questionCount, 10);
+  assert.equal(response.body.questionSets[0].totalPoints, 20);
+  assert.match(queries[0].sql, /LIMIT CASE WHEN \? THEN 10 ELSE NULL END/);
 });

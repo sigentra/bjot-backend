@@ -1,3 +1,5 @@
+const { Prisma } = require('@prisma/client');
+
 const GAME_IDS = ['time-attack', 'sudden-death', 'scholars-wager'];
 const TIME_ATTACK_SECONDS = 60;
 const SCHOLARS_WAGER_GOAL = 500;
@@ -28,6 +30,25 @@ function scoreAnswer(session, correct, wager) {
   return { currentScore, status, change };
 }
 
+function readWeeklyGameTotals(db, now = new Date()) {
+  const { start, end } = weeklyWindow(now);
+  // One row per student/game crosses the database boundary, regardless of how
+  // many attempts they played. Every eligible attempt still contributes.
+  return db.$queryRaw(Prisma.sql`
+    SELECT s.user_id AS "userId", s.game_type AS "gameType",
+      sum(s.current_score)::int AS "currentScore", count(*)::int AS attempts,
+      sum(s.questions_answered)::int AS "questionsAnswered",
+      CASE WHEN bool_and(s.correct_answers IS NOT NULL) THEN sum(s.correct_answers)::int END AS "correctAnswers",
+      CASE WHEN bool_and(s.duration IS NOT NULL) THEN sum(s.duration)::int END AS duration,
+      max(s.completed_at) AS "completedAt", 'completed'::text AS status,
+      json_build_object('name', u.name, 'department', u.department) AS "user"
+    FROM game_sessions s JOIN quiz_takers u ON u.id = s.user_id
+    WHERE s.game_type IN (${Prisma.join(GAME_IDS)}) AND s.status IN ('won', 'lost', 'completed')
+      AND s.completed_at >= ${start} AND s.completed_at < ${end}
+      AND s.questions_answered > 0 AND u.is_active
+    GROUP BY s.user_id, s.game_type, u.name, u.department`);
+}
+
 function buildLeaderboard(sessions, limit = 25, now = new Date(), viewerId = null) {
   const week = weeklyWindow(now);
   const totals = new Map();
@@ -43,7 +64,7 @@ function buildLeaderboard(sessions, limit = 25, now = new Date(), viewerId = nul
       totals.set(key, total);
     }
     total.score += session.currentScore;
-    total.attempts++;
+    total.attempts += session.attempts ?? 1;
     total.questionsAnswered += session.questionsAnswered;
     total.correctAnswers = total.correctAnswers !== null && Number.isInteger(session.correctAnswers)
       ? total.correctAnswers + session.correctAnswers : null;
@@ -81,4 +102,4 @@ function buildLeaderboard(sessions, limit = 25, now = new Date(), viewerId = nul
   return { games, overall: overall.slice(0, limit), totalPlayers, viewer, week: { startsAt: week.start.toISOString(), endsAt: week.end.toISOString(), timeZone: week.timeZone }, generatedAt: now.toISOString() };
 }
 
-module.exports = { GAME_IDS, TIME_ATTACK_SECONDS, SCHOLARS_WAGER_GOAL, MAX_WAGER, weeklyWindow, scoreAnswer, buildLeaderboard };
+module.exports = { GAME_IDS, TIME_ATTACK_SECONDS, SCHOLARS_WAGER_GOAL, MAX_WAGER, weeklyWindow, scoreAnswer, readWeeklyGameTotals, buildLeaderboard };

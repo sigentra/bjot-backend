@@ -91,6 +91,16 @@ const legacySubmit = (email = 'student@example.com', headers = deviceHeaders(ema
   name: 'Student', email, questionSetCombination: quiz.questionSets.map((set) => set.questionSetId), answers: [],
 }, { quizId: quiz.id }, headers);
 
+test('legacy public availability lists metadata without downloading paper contents', async (t) => {
+  const read = t.mock.method(db.quiz, 'findMany', async () => [{ ...quiz,
+    questionSets: quiz.questionSets.map(({ questions, ...set }) => ({ ...set, _count: { questions: questions.length } })),
+  }]);
+  const listed = await call(legacyRouter, 'post', '/available', { questionSetCombination: quiz.questionSets.map(set => set.questionSetId) });
+  assert.equal(listed.body.count, 1);
+  assert.equal(listed.body.quizzes[0].totalPoints, 96);
+  assert.equal(read.mock.calls[0].arguments[0].select.questionSets.select.questions, undefined);
+});
+
 test('listing and session responses preserve admin settings and session calculator availability in either state', async () => {
   for (const enabled of [false, true]) {
     quiz.multipleAttempts = enabled;

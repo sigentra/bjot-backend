@@ -30,8 +30,13 @@ test('public mocks list exam titles and start the selected exam when subjects ov
   const originalLoad = Module._load;
   const handlers = new Map();
   let selectedQuizId;
+  let catalogueQuery;
   require.cache[databasePath] = { id: databasePath, filename: databasePath, loaded: true, exports: {
-    quiz: { findMany: async () => quizzes, findUnique: async ({ where }) => quizzes.find((quiz) => quiz.id === where.id) },
+    quiz: { findMany: async (query) => {
+      catalogueQuery = query;
+      return quizzes.map(quiz => ({ ...quiz, questionSets: quiz.questionSets.map(({ questions, ...set }) =>
+        ({ ...set, _count: { questions: questions.length } })) }));
+    }, findUnique: async ({ where }) => quizzes.find((quiz) => quiz.id === where.id) },
     questionSet: {
       findMany: async () => setIds.map((id, index) => ({ id, title: `Subject ${index + 1}` })),
       count: async () => 4,
@@ -56,6 +61,10 @@ test('public mocks list exam titles and start the selected exam when subjects ov
       return response;
     };
     const listed = (await invoke('GET', '/question-sets')).data;
+    assert.equal(catalogueQuery.select.questionSets.select.questions, undefined);
+    assert.equal(catalogueQuery.select.questionSets.select._count.select.questions, true);
+    assert.equal(catalogueQuery.where.questionSets.every.questions.every.type.in.includes('essay'), false);
+    assert.equal(listed.mocks[0].questionCount, 4);
     assert.deepEqual(listed.mocks.map(({ id, title }) => ({ id, title })), quizIds.map((id, index) => ({ id, title: quizzes[index].title })));
     const response = await invoke('POST', '/mock/sessions', { name: 'Student', email: 'student@example.com', quizId: quizIds[1], questionSetIds: setIds });
     assert.equal(response.statusCode, 201);

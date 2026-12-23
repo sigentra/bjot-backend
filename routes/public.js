@@ -6,6 +6,7 @@ const { assertPublicMockRetakeAllowed, publicMockSubjects } = require('../utils/
 const { ensurePublicMockDevice, requirePublicMockDevice } = require('../utils/public-mock-device');
 const { isEnglishSubject, selectedSubjects, matchesSubjects } = require('../utils/mock-subjects');
 const { mockQuestionInclude, orderedMockQuestions } = require('../utils/mock-question-order');
+const { questionCount, catalogueWhere, catalogueSelect } = require('../utils/public-mock-catalogue');
 const {
   AUTO_GRADED_TYPES,
   publicQuestion,
@@ -37,8 +38,8 @@ const available = (quiz) =>
     : quiz.questionSets.length === 4) &&
   quiz.questionSets.every(
     (set) =>
-      set.questions.length &&
-      set.questions.every((question) => AUTO_GRADED_TYPES.has(question.type)),
+      questionCount(set) > 0 &&
+      (!set.questions || set.questions.every((question) => AUTO_GRADED_TYPES.has(question.type))),
   );
 
 router.post("/available", async (req, res) => {
@@ -58,8 +59,8 @@ router.post("/available", async (req, res) => {
         });
     }
     const quizzes = await prisma.quiz.findMany({
-      where: { isActive: true, isOpenQuiz: true },
-      include,
+      where: catalogueWhere,
+      select: catalogueSelect,
       orderBy: { createdAt: "desc" },
     });
     const matches = quizzes.filter(

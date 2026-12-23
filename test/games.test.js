@@ -49,7 +49,7 @@ const userId = '11111111-1111-4111-8111-111111111111';
 const sessionId = '22222222-2222-4222-8222-222222222222';
 const subjectId = '33333333-3333-4333-8333-333333333333';
 const questionId = '44444444-4444-4444-8444-444444444444';
-let session, used, histories, lockArgs, nextCalls;
+let session, used, histories, lockArgs, nextCalls, reads;
 const pool = [0, 1].map(index => ({ id: index ? '55555555-5555-4555-8555-555555555555' : questionId,
   question: 'What is 2 + 2?', type: 'multiple-choice', options: ['3', '4'], correctAnswer: 'B', points: 1, orderNum: index }));
 function reset(gameType = 'time-attack') {
@@ -57,17 +57,37 @@ function reset(gameType = 'time-attack') {
     goalScore: 500, status: 'active', startedAt: new Date(), questionsAnswered: 0, correctAnswers: 0, completedAt: null };
   session.timerStartedAt = session.startedAt;
   session.questionOrder = pool.map(question => question.id);
-  used = []; histories = []; nextCalls = 0;
+  used = []; histories = []; nextCalls = 0; reads = [];
 }
+const selected = (row, select) => Object.fromEntries(Object.entries(row).filter(([key]) => !select || select[key]));
 const db = {
-  $queryRaw: async (_strings, ...args) => { lockArgs = args; return args[1] && args[1] !== userId ? [] : [{ id: sessionId }]; },
-  $executeRaw: async () => 0,
+  $queryRaw: async (strings, ...args) => {
+    const sql = strings.sql || strings.join('');
+    reads.push(sql);
+    if (sql.includes('WITH ORDINALITY')) {
+      nextCalls++;
+      return session.questionOrder.map((id, index) => {
+        const question = pool.find(q => q.id === id && !q.isArchived);
+        return question && { ...question, queuePosition: index + 1 };
+      }).filter(Boolean).slice(0, 6);
+    }
+    lockArgs = args;
+    return args[1] && args[1] !== userId ? [] : [{ id: sessionId }];
+  },
+  $executeRaw: async (strings, ...args) => {
+    const sql = strings.join('');
+    if (sql.includes('question_order = ARRAY') && !session.questionOrder.length) {
+      session.questionOrder = pool.filter(q => !used.includes(q.id)).map(q => q.id).reverse();
+    }
+    if (sql.includes('question_order[(')) session.questionOrder = session.questionOrder.slice(args[0]);
+    return 0;
+  },
   gameSession: {
-    findUnique: async () => ({ ...session }),
+    findUnique: async ({ select }) => { assert.equal(select.questionOrder, undefined); return selected(session, select); },
     findFirst: async () => ({ ...session }),
     findMany: async () => [],
     create: async ({ data }) => { session = { ...session, ...data }; return session; },
-    update: async ({ data }) => { for (const [key, value] of Object.entries(data)) session[key] = value?.increment !== undefined ? session[key] + value.increment : value; return { ...session }; },
+    update: async ({ data, select }) => { assert.equal(select.questionOrder, undefined); for (const [key, value] of Object.entries(data)) session[key] = value?.increment !== undefined ? session[key] + value.increment : value; return selected(session, select); },
   },
   question: { findMany: async ({ where, select }) => {
     nextCalls++;
@@ -134,10 +154,11 @@ test('late answers finalize at the deadline without awarding points', async () =
   assert.equal(histories.length, 0);
 });
 
-test('question order is shuffled per round, persisted across refreshes, and never exposes answer keys', async () => {
+test('question order stays in Postgres, persists across refreshes, and never exposes answer keys', async () => {
   reset(); session.questionOrder = [];
-  const expected = orderedQuestions(pool, session.id).map(q => q.id);
   const response = await call('get', '/sessions/:id');
+  const expected = [...session.questionOrder];
+  assert.deepEqual(new Set(expected), new Set(pool.map(q => q.id)));
   assert.deepEqual(session.questionOrder, expected);
   assert.equal(response.body.session.question._id, expected[0]);
   const again = await call('get', '/sessions/:id');
@@ -281,14 +302,40 @@ test('leaderboard combines accuracy and timing across attempts and breaks ties b
 test('leaderboard reads every eligible attempt and expires abandoned rounds after 60 seconds', async (t) => {
   const expires = t.mock.method(db, '$executeRaw', async () => 0);
   const completedAt = new Date();
-  const attempts = [10, 20].map(currentScore => ({ userId, user: { name: 'Scholar' }, gameType: 'time-attack',
-    currentScore, completedAt, status: 'completed', questionsAnswered: 2, correctAnswers: 1, duration: 60 }));
-  const read = t.mock.method(db.gameSession, 'findMany', async () => attempts);
+  const totals = [{ userId, user: { name: 'Scholar' }, gameType: 'time-attack', attempts: 2,
+    currentScore: 30, completedAt, status: 'completed', questionsAnswered: 4, correctAnswers: 2, duration: 120 }];
+  const read = t.mock.method(db, '$queryRaw', async () => totals);
   const response = await call('get', '/leaderboard', undefined, userId, { limit: '1' });
   assert.equal(response.statusCode, 200);
   assert.equal(response.body.viewer.overall.totalScore, 30);
   assert.equal(response.body.viewer.overall.attempts, 2);
-  assert.equal(read.mock.calls[0].arguments[0].take, undefined);
-  assert.deepEqual(read.mock.calls[0].arguments[0].where.status.in, ['won', 'lost', 'completed']);
+  assert.match(read.mock.calls[0].arguments[0].sql, /sum\(s.current_score\)/);
+  assert.match(read.mock.calls[0].arguments[0].sql, /GROUP BY s.user_id, s.game_type/);
+  assert.match(read.mock.calls[0].arguments[0].sql, /s.status IN \('won', 'lost', 'completed'\)/);
   assert.deepEqual(expires.mock.calls[0].arguments.slice(1), [60, 60, 60]);
+});
+
+test('game reads return at most six playable questions even with a large queue and skip archived entries', async () => {
+  reset();
+  session.questionOrder = [...Array.from({ length: 1000 }, (_, i) => `deleted-${i}`), ...pool.map(q => q.id)];
+  const response = await call('get', '/sessions/:id');
+  assert.equal(response.body.session.question._id, questionId);
+  assert.match(reads.find(sql => sql.includes('WITH ORDINALITY')), /LIMIT 6/);
+  assert.equal(JSON.stringify(response.body).includes('deleted-'), false);
+  await call('post', '/sessions/:id/answer', { questionId, answer: '4' });
+  assert.deepEqual(session.questionOrder, [pool[1].id]);
+});
+
+test('database weekly totals preserve rankings, attempt counts, timing and accuracy from individual attempts', () => {
+  const now = new Date('2026-09-29T12:00:00Z');
+  const earlier = new Date(now - 1000);
+  const round = extra => ({ userId: 'A', user: { name: 'A' }, gameType: 'time-attack', status: 'completed',
+    completedAt: now, currentScore: 10, questionsAnswered: 2, correctAnswers: 1, duration: 60, ...extra });
+  const raw = [round({ completedAt: earlier }), round({ currentScore: 20, questionsAnswered: 3, duration: 30 }),
+    round({ gameType: 'sudden-death', currentScore: 50, duration: null }),
+    round({ userId: 'B', user: { name: 'B' }, currentScore: 40 }),
+    round({ userId: 'C', user: { name: 'C' }, gameType: 'scholars-wager', currentScore: 0, status: 'lost' })];
+  const grouped = [round({ currentScore: 30, questionsAnswered: 5, correctAnswers: 2, duration: 90, attempts: 2 }),
+    ...raw.slice(2).map(row => ({ ...row, attempts: 1 }))];
+  assert.deepEqual(buildLeaderboard(grouped, 1, now, 'A'), buildLeaderboard(raw, 1, now, 'A'));
 });
